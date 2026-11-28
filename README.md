@@ -49,13 +49,13 @@
   </p>
 </div>
 
-> **Transparency note**: This language and its runtime were designed and built in collaboration with **Gemini** and **ChatGPT** (AI-assisted development). Published as an open beta so anyone can inspect the VM, run benchmarks, test the sandbox, and suggest improvements.
+> **Transparency note**: This language and its runtime were designed and built in collaboration with **Gemini** and **ChatGPT** (AI-assisted development). Published openly so anyone can inspect the VM, run benchmarks, test the sandbox, and suggest improvements.
 
 ## Quick Start
 
 **Fastest way (Windows, no Rust required):**
 
-1. [Download `askane.exe` (4.4 MB single binary)](https://github.com/askane-co/askane/releases/latest/download/askane.exe) from the [latest release](https://github.com/askane-co/askane/releases/latest).
+1. [Download `askane.exe` (7.2 MiB single binary)](https://github.com/askane-co/askane/releases/latest/download/askane.exe) from the [latest release](https://github.com/askane-co/askane/releases/latest).
 2. Launch the **Askane Studio v2** GUI editor, open the REPL, or associate `.ask` files for 1-click launch:
 
 ```powershell
@@ -88,16 +88,17 @@ Everything in the repository is organized for one-click browsing:
 | `docs/` | Full language specification ([`SYNTAX.md`](docs/SYNTAX.md)) & visual assets | [Browse docs](docs/README.md) |
 | `src/` | Compiler, bytecode VM, Studio v2 GUI, and 63 zero-crate stdlib modules | [Codebase tour](src/README.md) |
 | `bench/` | 5-suite benchmark comparing Askane VM against Python and Node.js | [Benchmark suite](bench/README.md) |
-| `ROADMAP.md` | Released history and detailed `0.20.0` (media, maps, 3D files, VM speedup) -> `0.22.0` (`gfx3d`) plan | [View roadmap](ROADMAP.md) |
+| `ROADMAP.md` | Released history through `0.20.0` and upcoming `0.21.0` (rasterizer, fonts) -> `0.22.0` (`gfx3d`) plan | [View roadmap](ROADMAP.md) |
 | `SECURITY_AUDIT.md` | Sandbox threat model, capability flags, and security findings | [Read audit](SECURITY_AUDIT.md) |
 | `LICENSE` | MIT License (`askane-co`) | [Read license](LICENSE) |
 
 ## Highlights
 
-- **Single standalone binary**: lexer, AST parser, bytecode compiler, register/stack fast VM (`execute_fast`), and a rich standard library in pure Rust with zero Cargo dependencies.
+- **Single standalone binary**: lexer, AST parser, bytecode compiler, fast 16-byte `Value` / `TypedBuffer` stack VM (`execute_fast`) with `BudgetCore` metering, and 63 standard modules in pure Rust with zero Cargo dependencies.
 - **Expression-first syntax**: `{ ... }` blocks, `if`/`else`, `match`, pipelines (`|>`, `|?>`, `|*>`, `|>=`, `_`), inline `recover`, tagged templates (`log"..."`, `sql"..."`), `struct`, `set`, `bytes`, and built-in `spec` tests.
-- **Sandbox & contracts**: default-deny permissions for network, filesystem outside root, env, args, clipboard, global input, and process execution, plus `needs` declarations and `sandbox { ... }` privilege attenuation.
-- **Built-in tooling**: multiline REPL, `.askc` bytecode cache (`--no-cache`, cleaned via `askane clean`), `askane check [--diagnostic-format=json]`, `askane --explain E0401`, `askane info`, `askane doctor`, `askane modules`, `askane clean`, `askane fmt [--check] [--diff] [--stdin]`, `askane test [--deterministic] [--update-snapshots] [--filter=<pattern>]`, `askane permissions`, `askane init`, `askane setup`, benchmark suite (`bench/`), and Windows Askane Studio v2 (`--gui`) with project explorer, tabs, search/replace, line numbers, and permissions toggles.
+- **Media, 2D/3D assets & HAL**: built-in image codecs (`PNG`/`BMP`/`TGA`/`QOI`/`GIF`/`JPEG`), multi-channel `audio` mixer, `.obj`/`.gltf` `mesh`, `tiled`, `terrain`, `nav`, `lighting`, `postfx`, and `scene` loop, backed by Windows (Win32/WinHTTP/waveOut) and Linux (X11/OpenSSL/ALSA) HAL backends.
+- **Sandbox, contracts & bundles**: default-deny permissions for network, filesystem outside root, multi-channel audio, env, args, clipboard, global input, and process execution, plus `needs` declarations, `sandbox { ... }` privilege attenuation, and signed/hashed `ASKANE-PAK` single-file bundles (`--bundle`, `--embed`, `--bundle-mode=hermetic|overlay`).
+- **Built-in tooling**: multiline REPL, `.askc` bytecode cache (`--no-cache`, cleaned via `askane clean`), `askane check [--diagnostic-format=json]` with compile-time asset audit (`E0565`, `W0501`/`W0502`), `askane lsp` stdio JSON-RPC language server, `askane --explain E0401`, `askane info`, `askane doctor`, `askane modules`, `askane bundle`, `askane fmt [--check] [--diff] [--stdin]`, `askane test [--deterministic] [--update-snapshots] [--filter=<pattern>]`, `askane permissions`, `askane init [--template app|game]`, `askane setup`, benchmark suite (`bench/`), and Windows Askane Studio v2 (`--gui`).
 
 ## How It Works Under the Hood
 
@@ -261,20 +262,22 @@ spec "player mana stays non-negative" {
 
 ## Security model
 
-By default filesystem paths are checked against the script directory. Network access, `sys.env`, `sys.args`, `sys.exit`, and `mem` are blocked. The VM has a 10-million instruction budget per top-level run; source files are limited to 4 MiB and `fs.read` to 32 MiB. Graphics scripts exceeding the budget need `--max-steps` or trusted mode (`neon_dodge` configures its limits in [`askane.toml`](examples/neon_dodge/askane.toml)).
+By default filesystem paths are checked against the script directory, and packaged `ASKANE-PAK` runs default to `--bundle-mode=hermetic` VFS isolation (host overrides ignored, `E_BUNDLE_CORRUPT` on hash mismatch). Network access, multi-channel `audio`, `sys.env`, `sys.args`, `sys.exit`, and `mem` are blocked by default. The VM has a 10-million instruction budget per top-level run; source files are limited to 4 MiB and `fs.read` to 32 MiB. Graphics scripts exceeding the budget need `--max-steps` or trusted mode (`neon_dodge` configures its limits in [`askane.toml`](examples/neon_dodge/askane.toml)).
 
 Granular permission flags are supported in addition to `--unsafe`:
 - `--allow-net[=host[:port],...]`: allow HTTPS requests (all hosts or specific allowlist)
 - `--allow-read[=dir,...]` / `--allow-write[=dir,...]`: allow reading/writing outside the script directory
+- `--allow-audio`: allow multi-channel audio device/engine access (legacy `play(path)`/`stop()` still work under `--allow-read`)
 - `--allow-env[=VAR,...]`: allow `sys.env()` / `os.env()` (all or specific variables)
 - `--allow-args`: allow `sys.args()` / `os.args()`
+- `--bundle <pak>` / `--bundle-mode=hermetic|overlay`: run a packaged `ASKANE-PAK` archive in isolated or disk-overlay VFS mode
 - `--max-steps=N`: override the 10-million sandbox instruction budget
 - `--timeout=MS`: override the 30-second sandbox wall-clock deadline
 - `--allow-clipboard`: allow `clipboard.get_text()` and `clipboard.set_text()`
 - `--allow-input`: allow global `input.key_down()`, `hotkey()`, `mouse_down()`, `mouse_pos()`
 - `--allow-exec[=cmd,...]`: allow `process.run()` for specific executables or any command
 
-`askane --unsafe script.ask` enables unrestricted files, HTTPS network requests and system functions. Memory access additionally requires `ASKANE_ENABLE_UNSAFE_MEM=1`. HTTPS requests verify certificates using WinHTTP, disable automatic redirects and ambient Windows authentication, and use per-operation timeouts. HTTP errors omit URLs to avoid leaking query-string credentials. The API example requires `--allow-net=httpbin.org` or `--unsafe`.
+`askane --unsafe script.ask` enables unrestricted files, HTTPS network requests and system functions. Memory access additionally requires `ASKANE_ENABLE_UNSAFE_MEM=1`. HTTPS requests verify certificates and hostnames using WinHTTP on Windows and OpenSSL (`libssl` with `SSL_VERIFY_PEER`) on Linux, reject non-`https://` redirects, disable ambient Windows authentication, and enforce per-operation timeouts. HTTP errors omit URLs to avoid leaking query-string credentials. The API example requires `--allow-net=httpbin.org` or `--unsafe`.
 
 This is an in-process policy, **not an OS security boundary**: filesystem checks are not atomic with opening files, hard links are not isolated, memory is not fully metered, and graphics/console I/O remain available. Run hostile scripts in an OS-isolated environment without sensitive files. HTTPS is encryption, not anonymity: a contacted server can see your public IP address. See [SECURITY_AUDIT.md](SECURITY_AUDIT.md) for findings and [ROADMAP.md](ROADMAP.md) for proposed next releases.
 
@@ -284,7 +287,7 @@ This is an in-process policy, **not an OS security boundary**: filesystem checks
   <img src="docs/roadmap.jpg" alt="Askane Roadmap" />
 </a>
 
-Click [ROADMAP.md](ROADMAP.md) for the full milestone breakdown (`v0.20.0` media, maps, terrain, `.obj`/`.gltf` 3D assets, VM speedup & LSP -> `v0.22.0` `gfx3d`).
+Click [ROADMAP.md](ROADMAP.md) for the full milestone breakdown (released history through `v0.20.0`, and the upcoming `v0.21.0` rasterizer/fonts -> `v0.22.0` `gfx3d` plan).
 
 ## Mascot
 
