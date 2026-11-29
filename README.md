@@ -45,6 +45,10 @@
     &nbsp;&middot;&nbsp;
     <a href="SECURITY_AUDIT.md">Security Audit</a>
     &nbsp;&middot;&nbsp;
+    <a href="SECURITY.md">Security</a>
+    &nbsp;&middot;&nbsp;
+    <a href="TERMS.md">Terms</a>
+    &nbsp;&middot;&nbsp;
     <a href="ROADMAP.md">Roadmap</a>
   </p>
 </div>
@@ -90,6 +94,8 @@ Everything in the repository is organized for one-click browsing:
 | `bench/` | 5-suite benchmark comparing Askane VM against Python and Node.js | [Benchmark suite](bench/README.md) |
 | `ROADMAP.md` | Released history through `0.20.1` and upcoming `0.21.0` (rasterizer, fonts) -> `0.22.0` (`gfx3d`) plan | [View roadmap](ROADMAP.md) |
 | `SECURITY_AUDIT.md` | Sandbox threat model, capability flags, and security findings | [Read audit](SECURITY_AUDIT.md) |
+| `SECURITY.md` | Vulnerability reporting policy, supported versions & security scope | [Security policy](SECURITY.md) |
+| `TERMS.md` | Acceptable use, sandbox boundaries, zero telemetry & sponsorship terms (EN/RU) | [Read terms](TERMS.md) |
 | `LICENSE` | MIT License (`askane-co`) | [Read license](LICENSE) |
 
 ## Highlights
@@ -279,7 +285,7 @@ Granular permission flags are supported in addition to `--unsafe`:
 
 `askane --unsafe script.ask` enables unrestricted files, HTTPS network requests and system functions. Memory access additionally requires `ASKANE_ENABLE_UNSAFE_MEM=1`. HTTPS requests verify certificates and hostnames using WinHTTP on Windows and OpenSSL (`libssl` with `SSL_VERIFY_PEER`) on Linux, reject non-`https://` redirects, disable ambient Windows authentication, and enforce per-operation timeouts. HTTP errors omit URLs to avoid leaking query-string credentials. The API example requires `--allow-net=httpbin.org` or `--unsafe`.
 
-This is an in-process policy, **not an OS security boundary**: filesystem checks are not atomic with opening files, hard links are not isolated, memory is not fully metered, and graphics/console I/O remain available. Run hostile scripts in an OS-isolated environment without sensitive files. HTTPS is encryption, not anonymity: a contacted server can see your public IP address. See [SECURITY_AUDIT.md](SECURITY_AUDIT.md) for findings and [ROADMAP.md](ROADMAP.md) for proposed next releases.
+This is an in-process policy, **not an OS security boundary**: filesystem checks are not atomic with opening files, hard links are not isolated, host OS/native allocations outside metered budgets are not isolated, and graphics/console I/O remain available. Run hostile scripts in an OS-isolated environment without sensitive files. HTTPS is encryption, not anonymity: a contacted server can see your public IP address. See [TERMS.md](TERMS.md), [SECURITY.md](SECURITY.md), [SECURITY_AUDIT.md](SECURITY_AUDIT.md), and [ROADMAP.md](ROADMAP.md) for terms, boundaries, findings, and upcoming work.
 
 ## Roadmap
 
@@ -293,6 +299,8 @@ Click [ROADMAP.md](ROADMAP.md) for the full milestone breakdown (released histor
 
 Askane's official mascot is a **Plecostomus** (**Pleco**), a humble little armored catfish that bravely cleans up messy code and keeps the tank spotless.
 
-## License
+## License, Terms & Support
 
-[MIT](LICENSE)
+- Licensed under the [MIT License](LICENSE).
+- Usage boundaries, privacy (zero telemetry), and disclaimers: [TERMS.md](TERMS.md) and [SECURITY.md](SECURITY.md).
+- Voluntary unconditional support (no perks/SLA): [DonationAlerts (`dalink.to/askane`)](https://dalink.to/askane).
