@@ -192,13 +192,14 @@ where
         let pairs = tokenize_fnt_line(line);
         match tag {
             "info" => {
-                size = parse_i32_attr(&pairs, "size", Some(16))?.abs();
-                if !(8..=128).contains(&size) {
+                let raw_size = parse_i32_attr(&pairs, "size", Some(16))?.unsigned_abs();
+                if !(8..=128).contains(&raw_size) {
                     return Err(format!(
                         "BMFont size {} out of supported 8..=128 range",
-                        size
+                        raw_size
                     ));
                 }
+                size = raw_size as i32;
             }
             "common" => {
                 line_height = parse_i32_attr(&pairs, "lineHeight", None)?;

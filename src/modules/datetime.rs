@@ -115,13 +115,28 @@ fn dt_format(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         _ => return Err("datetime.format() fmt must be a string".to_string()),
     };
     let (y, m, d, hh, mm, ss) = decompose_unix(ts);
-    let out = fmt
-        .replace("%Y", &format!("{:04}", y))
-        .replace("%m", &format!("{:02}", m))
-        .replace("%d", &format!("{:02}", d))
-        .replace("%H", &format!("{:02}", hh))
-        .replace("%M", &format!("{:02}", mm))
-        .replace("%S", &format!("{:02}", ss));
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut chars = fmt.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some('Y') => out.push_str(&format!("{:04}", y)),
+                Some('m') => out.push_str(&format!("{:02}", m)),
+                Some('d') => out.push_str(&format!("{:02}", d)),
+                Some('H') => out.push_str(&format!("{:02}", hh)),
+                Some('M') => out.push_str(&format!("{:02}", mm)),
+                Some('S') => out.push_str(&format!("{:02}", ss)),
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
     Ok(Value::from_str(out))
 }
 
@@ -133,11 +148,14 @@ fn dt_parse_iso(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         Value::Str(s) => s.trim(),
         _ => return Err("datetime.parse_iso() expects a string".to_string()),
     };
-    let s = raw.strip_suffix('Z').unwrap_or(raw);
-    let (date_part, time_part) = if let Some((d, t)) = s.split_once('T') {
-        (d, Some(t))
+    let (date_part, time_raw) = if let Some((d, t)) = raw
+        .split_once('T')
+        .or_else(|| raw.split_once('t'))
+        .or_else(|| raw.split_once(' '))
+    {
+        (d, Some(t.trim()))
     } else {
-        (s, None)
+        (raw, None)
     };
     let d_parts: Vec<&str> = date_part.split('-').collect();
     if d_parts.len() != 3 {
@@ -152,8 +170,52 @@ fn dt_parse_iso(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if !(1..=12).contains(&m) || d == 0 || d > max_d {
         return Err("datetime.parse_iso(): month or day out of range".to_string());
     }
-    let (hh, mm, ss) = if let Some(t) = time_part {
-        let t_parts: Vec<&str> = t.split(':').collect();
+    let mut tz_offset_secs: i128 = 0;
+    let (hh, mm, ss) = if let Some(t_full) = time_raw {
+        let t_no_z = if let Some(stripped) = t_full.strip_suffix(['Z', 'z']) {
+            stripped
+        } else if let Some(tz_pos) = t_full.rfind(['+', '-']) {
+            let tz_str = &t_full[tz_pos..];
+            let sign: i128 = if tz_str.starts_with('-') { -1 } else { 1 };
+            let tz_body = &tz_str[1..];
+            let (tz_h, tz_m) = if let Some((h_s, m_s)) = tz_body.split_once(':') {
+                let h: u32 = h_s.parse().map_err(|_| "invalid timezone hour".to_string())?;
+                let m: u32 = m_s.parse().map_err(|_| "invalid timezone minute".to_string())?;
+                (h, m)
+            } else if tz_body.len() == 4 {
+                let h: u32 = tz_body[..2]
+                    .parse()
+                    .map_err(|_| "invalid timezone hour".to_string())?;
+                let m: u32 = tz_body[2..]
+                    .parse()
+                    .map_err(|_| "invalid timezone minute".to_string())?;
+                (h, m)
+            } else if tz_body.len() == 2 {
+                let h: u32 = tz_body
+                    .parse()
+                    .map_err(|_| "invalid timezone hour".to_string())?;
+                (h, 0)
+            } else {
+                return Err("datetime.parse_iso(): invalid timezone offset".to_string());
+            };
+            if tz_h > 23 || tz_m > 59 {
+                return Err("datetime.parse_iso(): timezone offset out of range".to_string());
+            }
+            tz_offset_secs = sign * ((tz_h as i128) * 3600 + (tz_m as i128) * 60);
+            &t_full[..tz_pos]
+        } else {
+            t_full
+        };
+        let t_clean = match t_no_z.split_once('.') {
+            Some((main, frac)) => {
+                if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("datetime.parse_iso(): invalid fractional seconds".to_string());
+                }
+                main
+            }
+            None => t_no_z,
+        };
+        let t_parts: Vec<&str> = t_clean.split(':').collect();
         if t_parts.len() != 3 {
             return Err(
                 "datetime.parse_iso(): invalid time format (expected HH:MM:SS)".to_string(),
@@ -178,6 +240,7 @@ fn dt_parse_iso(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let ts_i128 = days
         .checked_mul(86_400)
         .and_then(|s| s.checked_add((hh as i128) * 3600 + (mm as i128) * 60 + (ss as i128)))
+        .and_then(|s| s.checked_sub(tz_offset_secs))
         .ok_or_else(|| "datetime.parse_iso(): timestamp out of range".to_string())?;
     let ts = i64::try_from(ts_i128)
         .map_err(|_| "datetime.parse_iso(): timestamp out of i64 range".to_string())?;

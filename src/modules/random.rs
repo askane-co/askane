@@ -75,7 +75,54 @@ pub(crate) fn os_random_bytes(buf: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn os_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    use std::ffi::c_void;
+    unsafe extern "C" {
+        fn arc4random_buf(buf: *mut c_void, nbytes: usize);
+    }
+    if !buf.is_empty() {
+        unsafe {
+            arc4random_buf(buf.as_mut_ptr() as *mut c_void, buf.len());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn os_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::io::Read;
+    unsafe extern "C" {
+        fn getrandom(buf: *mut c_void, buflen: usize, flags: u32) -> isize;
+    }
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let rc = unsafe {
+            getrandom(
+                buf[filled..].as_mut_ptr() as *mut c_void,
+                buf.len() - filled,
+                0,
+            )
+        };
+        if rc > 0 {
+            filled += rc as usize;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            // Fallback to /dev/urandom only if getrandom syscall is unsupported.
+            let mut f = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
+            f.read_exact(&mut buf[filled..])
+                .map_err(|e| e.to_string())?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
 pub(crate) fn os_random_bytes(buf: &mut [u8]) -> Result<(), String> {
     use std::io::Read;
     let mut f = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;

@@ -417,8 +417,10 @@ fn kv_open(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
 
     let handle_val = KV_STORES.with(|reg| {
         let mut reg = reg.borrow_mut();
-        let id = reg.next_id;
-        reg.next_id += 1;
+        let mut id = crate::modules::fs::next_secure_handle_id(&mut reg.next_id);
+        while reg.stores.contains_key(&id) {
+            id = crate::modules::fs::next_secure_handle_id(&mut reg.next_id);
+        }
         reg.stores.insert(
             id,
             KvStore {
@@ -663,27 +665,45 @@ fn kv_compact(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         vm.charge_io(snapshot.len())?;
         vm.charge_work((snapshot.len() as u64) / 32 + 8)?;
 
-        let tmp_path = store.path.with_extension("kvtmp");
-        let mut tmp_file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .map_err(|e| e.to_string())?;
-        tmp_file.write_all(&snapshot).map_err(|e| e.to_string())?;
-        tmp_file.sync_all().map_err(|e| e.to_string())?;
+        let parent = store
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let raw_store_path = crate::modules::fs::strip_verbatim(&store.path).into_owned();
+        let validated_store_path = vm.resolve_write_path(&raw_store_path)?;
+        crate::modules::fs::check_safe_write_target(vm, &validated_store_path, &raw_store_path)?;
+        if let Ok(pmeta) = fs::symlink_metadata(parent) {
+            if crate::modules::fs::is_symlink_or_reparse_point(&pmeta) {
+                return Err("kv.compact(): refusing symlink/reparse parent directory".to_string());
+            }
+        }
+        let (tmp_path, mut tmp_file) =
+            crate::modules::fs::open_unique_temp_file(parent, "askane_kv", "kvtmp")?;
+        if let Err(e) = tmp_file
+            .write_all(&snapshot)
+            .and_then(|_| tmp_file.sync_all())
+        {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
         drop(tmp_file);
 
         drop(store.file.take());
         #[cfg(windows)]
-        let _ = fs::remove_file(&store.path);
-        fs::rename(&tmp_path, &store.path).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&validated_store_path);
+        if let Err(e) = fs::rename(&tmp_path, &validated_store_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
         let mut new_file = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(&store.path)
+            .open(&validated_store_path)
             .map_err(|e| e.to_string())?;
         new_file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        store.path = validated_store_path;
         store.file = Some(new_file);
         Ok(Value::Int(snapshot.len() as i64))
     })

@@ -372,44 +372,44 @@ impl BufData {
             return Ok(());
         }
 
-        let mut sx0 = src_x;
-        let mut sy0 = src_y;
-        let mut dx0 = dst_x;
-        let mut dy0 = dst_y;
-        let mut cw = copy_w;
-        let mut ch = copy_h;
+        let mut sx0 = src_x as i128;
+        let mut sy0 = src_y as i128;
+        let mut dx0 = dst_x as i128;
+        let mut dy0 = dst_y as i128;
+        let mut cw = copy_w as i128;
+        let mut ch = copy_h as i128;
 
         if sx0 < 0 {
             let cut = -sx0;
             sx0 = 0;
-            dx0 = dx0.saturating_add(cut);
+            dx0 += cut;
             cw -= cut;
         }
         if sy0 < 0 {
             let cut = -sy0;
             sy0 = 0;
-            dy0 = dy0.saturating_add(cut);
+            dy0 += cut;
             ch -= cut;
         }
         if dx0 < 0 {
             let cut = -dx0;
             dx0 = 0;
-            sx0 = sx0.saturating_add(cut);
+            sx0 += cut;
             cw -= cut;
         }
         if dy0 < 0 {
             let cut = -dy0;
             dy0 = 0;
-            sy0 = sy0.saturating_add(cut);
+            sy0 += cut;
             ch -= cut;
         }
         if cw <= 0 || ch <= 0 {
             return Ok(());
         }
-        let max_sw = (src_w as i64).saturating_sub(sx0);
-        let max_dw = (dst_w as i64).saturating_sub(dx0);
-        let max_sh = (src_h as i64).saturating_sub(sy0);
-        let max_dh = (dst_h as i64).saturating_sub(dy0);
+        let max_sw = (src_w as i128).saturating_sub(sx0);
+        let max_dw = (dst_w as i128).saturating_sub(dx0);
+        let max_sh = (src_h as i128).saturating_sub(sy0);
+        let max_dh = (dst_h as i128).saturating_sub(dy0);
         cw = cw.min(max_sw).min(max_dw);
         ch = ch.min(max_sh).min(max_dh);
         if cw <= 0 || ch <= 0 {

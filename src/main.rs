@@ -62,7 +62,7 @@ use parser::Parser;
 use value::Value;
 use vm::{Permissions, VM};
 
-const VERSION: &str = "0.20.0";
+const VERSION: &str = "0.20.1";
 pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn read_text_limited(path: &std::path::Path, limit: usize) -> Result<String, String> {
@@ -317,6 +317,7 @@ fn run_file_core_full_with_bundle(
     }
     let mut vm = VM::new_with_sandbox(!permissions.allow_all);
     vm.set_permissions(permissions);
+    vm.set_cli_exit_allowed(true);
     vm.set_bytecode_cache(!no_cache);
     vm.set_script_file(path);
     vm.set_profile(profile);
@@ -353,6 +354,12 @@ fn run_file_core_full_with_bundle(
     } else {
         vm.run(proto)
     };
+    if let Some(code) = vm.take_exit_code() {
+        if profile {
+            print_profile_report(&vm);
+        }
+        std::process::exit(code);
+    }
     run_result.map_err(|e| format_error_with_opts(Some(path), &source, &e, color))?;
     if include_specs && !vm.spec_results().is_empty() {
         let mut failed_specs = 0usize;
@@ -1092,11 +1099,44 @@ fn inspect_permissions_file(
                         "audio (multi-channel mixer requires --allow-audio; legacy play(path)/stop() work under --allow-read [legacy])",
                     ),
                     "mem" => Some("mem (requires --unsafe and ASKANE_ENABLE_UNSAFE_MEM=1)"),
-                    "gfx" => Some("gfx (Win32 GUI window)"),
+                    "gfx" => Some("gfx (Win32/X11 GUI window or headless framebuffer)"),
+                    "assets" => Some("assets (asset cache & VFS reads, sandboxed to script dir)"),
+                    "image" => Some("image (image decode/load, sandboxed to script dir)"),
+                    "mesh" => Some("mesh (3D model load, sandboxed to script dir)"),
+                    "tiled" => Some("tiled (Tiled map load, sandboxed to script dir)"),
+                    "terrain" => Some("terrain (heightmap load, sandboxed to script dir)"),
+                    "postfx" => Some("postfx (LUT load/snapshot, sandboxed to script dir)"),
+                    "cubemap" => Some("cubemap (cubemap face load, sandboxed to script dir)"),
+                    "test" => Some("test (assertions and __snapshots__ writes)"),
                     _ => None,
                 };
                 if let Some(d) = desc {
                     push_unique(capabilities, d.to_string());
+                } else if !crate::modules::BUILTIN_MODULE_NAMES.contains(&name.as_str()) {
+                    let d = format!("file import '{}' (inherits caller permissions)", name);
+                    push_unique(capabilities, d);
+                    let base_dir = match path.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => parent,
+                        _ => std::path::Path::new("."),
+                    };
+                    let joined = base_dir.join(&name);
+                    let candidates = [joined.join("mod.ask"), joined.with_extension("ask")];
+                    if let Some(sub) = candidates.iter().find(|c| {
+                        fs::symlink_metadata(c)
+                            .is_ok_and(|m| !crate::modules::fs::is_symlink_or_reparse_point(&m) && m.is_file())
+                    }) {
+                        inspect_permissions_file(sub, visited, capabilities, depth + 1)?;
+                    } else if let Some(non_file) = candidates.iter().find(|c| c.exists()) {
+                        return Err(format!(
+                            "Imported path '{}' is not a regular file",
+                            non_file.display()
+                        ));
+                    } else {
+                        push_unique(
+                            capabilities,
+                            format!("file import '{}' (file not found; uninspected)", name),
+                        );
+                    }
                 }
             }
             ast::ImportSource::Path(p) => {
@@ -1160,9 +1200,15 @@ fn run_eval(
     if let Some(sargs) = script_args {
         vm.set_script_args(sargs.to_vec());
     }
-    let val = vm
-        .run(proto)
-        .map_err(|e| format_error_with_opts(None, code, &e, color))?;
+    vm.set_cli_exit_allowed(true);
+    let run_res = vm.run(proto);
+    if let Some(code) = vm.take_exit_code() {
+        if profile {
+            print_profile_report(&vm);
+        }
+        std::process::exit(code);
+    }
+    let val = run_res.map_err(|e| format_error_with_opts(None, code, &e, color))?;
     if !matches!(val, Value::Unit) {
         println!("{}", val);
     }
@@ -1425,7 +1471,7 @@ fn parse_toml_u64(raw: &str, field: &str) -> Result<u64, String> {
     })
 }
 
-fn parse_askane_manifest(src: &str) -> Result<AskaneManifest, String> {
+pub(crate) fn parse_askane_manifest(src: &str) -> Result<AskaneManifest, String> {
     let mut manifest = AskaneManifest::default();
     let mut section = String::new();
     for (line_no, raw_line) in src.lines().enumerate() {
@@ -1489,7 +1535,7 @@ fn load_manifest_from_dir(
             ));
         }
     };
-    if meta.file_type().is_symlink() {
+    if crate::modules::fs::is_symlink_or_reparse_point(&meta) {
         return Err(format!(
             "Refusing symlink manifest '{}'",
             manifest_path.display()
@@ -1557,7 +1603,9 @@ fn resolve_manifest_subpath(
             std::path::Component::Normal(part) => {
                 depth += 1;
                 walk.push(part);
-                if fs::symlink_metadata(&walk).is_ok_and(|m| m.file_type().is_symlink()) {
+                if fs::symlink_metadata(&walk)
+                    .is_ok_and(|m| crate::modules::fs::is_symlink_or_reparse_point(&m))
+                {
                     return Err(format!(
                         "askane.toml '{}' path '{}' cannot reference or traverse symlinks",
                         field, rel
@@ -2474,26 +2522,61 @@ fn run_clean_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn append_csv(target: &mut Option<Vec<String>>, value: Option<&str>) {
+fn append_csv(
+    target: &mut Option<Vec<String>>,
+    value: Option<&str>,
+    flag: &str,
+) -> Result<(), String> {
     match value {
-        Some(list) if !list.is_empty() => {
-            let items = target.get_or_insert_with(Vec::new);
-            for part in list.split(',').filter(|s| !s.is_empty()) {
-                items.push(part.to_string());
-            }
-        }
-        _ => {
+        None => {
             *target = Some(Vec::new());
+            Ok(())
+        }
+        Some(list) => {
+            let parts: Vec<String> = list
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if parts.is_empty() {
+                return Err(format!(
+                    "Option '{}=' requires at least one non-empty value",
+                    flag
+                ));
+            }
+            let items = target.get_or_insert_with(Vec::new);
+            items.extend(parts);
+            Ok(())
         }
     }
 }
 
-fn append_csv_paths(target: &mut Option<Vec<std::path::PathBuf>>, value: Option<&str>) {
+fn append_csv_paths(
+    target: &mut Option<Vec<std::path::PathBuf>>,
+    value: Option<&str>,
+    flag: &str,
+) -> Result<(), String> {
     match value {
-        Some(list) if !list.is_empty() => {
+        None => {
+            *target = Some(Vec::new());
+            Ok(())
+        }
+        Some(list) => {
+            let parts: Vec<&str> = list
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                return Err(format!(
+                    "Option '{}=' requires at least one non-empty path",
+                    flag
+                ));
+            }
             let cwd = env::current_dir().ok();
             let items = target.get_or_insert_with(Vec::new);
-            for part in list.split(',').filter(|s| !s.is_empty()) {
+            for part in parts {
                 let p = std::path::PathBuf::from(part);
                 let resolved = if p.is_absolute() {
                     p
@@ -2504,9 +2587,7 @@ fn append_csv_paths(target: &mut Option<Vec<std::path::PathBuf>>, value: Option<
                 };
                 items.push(resolved);
             }
-        }
-        _ => {
-            *target = Some(Vec::new());
+            Ok(())
         }
     }
 }
@@ -3405,6 +3486,7 @@ fn parse_run_args(args: &[String]) -> Result<CliParseOutcome, String> {
         let arg = &args[i];
         if arg == "--" {
             script_args = Some(args[i + 1..].to_vec());
+            perms.allow_sys_args = true;
             break;
         }
         if arg == "-h" || arg == "--help" {
@@ -3453,21 +3535,21 @@ fn parse_run_args(args: &[String]) -> Result<CliParseOutcome, String> {
                 perms.max_duration_ms = Some(ms);
             }
         } else if arg == "--allow-net" {
-            append_csv(&mut perms.allow_net, None);
+            append_csv(&mut perms.allow_net, None, "--allow-net")?;
         } else if let Some(val) = arg.strip_prefix("--allow-net=") {
-            append_csv(&mut perms.allow_net, Some(val));
+            append_csv(&mut perms.allow_net, Some(val), "--allow-net")?;
         } else if arg == "--allow-read" {
-            append_csv_paths(&mut perms.allow_read, None);
+            append_csv_paths(&mut perms.allow_read, None, "--allow-read")?;
         } else if let Some(val) = arg.strip_prefix("--allow-read=") {
-            append_csv_paths(&mut perms.allow_read, Some(val));
+            append_csv_paths(&mut perms.allow_read, Some(val), "--allow-read")?;
         } else if arg == "--allow-write" {
-            append_csv_paths(&mut perms.allow_write, None);
+            append_csv_paths(&mut perms.allow_write, None, "--allow-write")?;
         } else if let Some(val) = arg.strip_prefix("--allow-write=") {
-            append_csv_paths(&mut perms.allow_write, Some(val));
+            append_csv_paths(&mut perms.allow_write, Some(val), "--allow-write")?;
         } else if arg == "--allow-env" {
-            append_csv(&mut perms.allow_env, None);
+            append_csv(&mut perms.allow_env, None, "--allow-env")?;
         } else if let Some(val) = arg.strip_prefix("--allow-env=") {
-            append_csv(&mut perms.allow_env, Some(val));
+            append_csv(&mut perms.allow_env, Some(val), "--allow-env")?;
         } else if arg == "--allow-args" {
             perms.allow_sys_args = true;
         } else if arg == "--allow-clipboard" {
@@ -3477,9 +3559,9 @@ fn parse_run_args(args: &[String]) -> Result<CliParseOutcome, String> {
         } else if arg == "--allow-audio" {
             perms.allow_audio = true;
         } else if arg == "--allow-exec" {
-            append_csv(&mut perms.allow_exec, None);
+            append_csv(&mut perms.allow_exec, None, "--allow-exec")?;
         } else if let Some(val) = arg.strip_prefix("--allow-exec=") {
-            append_csv(&mut perms.allow_exec, Some(val));
+            append_csv(&mut perms.allow_exec, Some(val), "--allow-exec")?;
         } else if let Some(val) = arg.strip_prefix("--max-steps=") {
             match val.parse::<u64>() {
                 Ok(n) => {
@@ -3601,6 +3683,7 @@ fn run_pak_archive(
     mut permissions: Permissions,
     script_args: Option<&[String]>,
     no_color: bool,
+    explicit_limits: ExplicitLimits,
 ) -> Result<(), String> {
     let color = use_cli_color(no_color);
     let mut entry_rel = if let Some(ov) = entry_override {
@@ -3623,12 +3706,7 @@ fn run_pak_archive(
     if let Some(toml_bytes) = pak.read_logical("askane.toml")? {
         if let Ok(toml_src) = std::str::from_utf8(&toml_bytes) {
             let m = parse_askane_manifest(toml_src)?;
-            let expl = ExplicitLimits {
-                max_steps: permissions.max_instructions.is_some(),
-                max_mem: permissions.max_memory_bytes.is_some(),
-                timeout: permissions.max_duration_ms.is_some(),
-            };
-            apply_manifest_limits(&mut permissions, &m, expl);
+            apply_manifest_limits(&mut permissions, &m, explicit_limits);
         }
     }
 
@@ -3665,6 +3743,7 @@ fn run_pak_archive(
 
     let mut vm = VM::new_with_sandbox(!permissions.allow_all);
     vm.set_permissions(permissions);
+    vm.set_cli_exit_allowed(true);
     vm.set_bundle_mode(bundle_mode);
     vm.mount_pak(pak);
     vm.set_script_file(&entry_rel);
@@ -3687,6 +3766,12 @@ fn run_pak_archive(
     } else {
         vm.run(proto)
     };
+    if let Some(code) = vm.take_exit_code() {
+        if profile {
+            print_profile_report(&vm);
+        }
+        std::process::exit(code);
+    }
     res.map_err(|e| format_error_with_opts(Some(&entry_rel), &source_text, &e, color))?;
     if profile {
         print_profile_report(&vm);
@@ -3925,6 +4010,7 @@ fn main() {
                 Permissions::sandboxed(),
                 sargs,
                 false,
+                ExplicitLimits::default(),
             ) {
                 eprintln!("{}", e);
                 process::exit(1);
@@ -4253,6 +4339,7 @@ fn main() {
                 perms,
                 script_args.as_deref(),
                 no_color,
+                explicit_limits,
             ) {
                 eprintln!("{}", e);
                 process::exit(1);
@@ -6822,7 +6909,7 @@ let custom = html_tag"<p>${user}:${x}</p>";
 }
 "#;
         let val = VM::new().run(compile_source(code).unwrap()).unwrap();
-        let Value::Dict(map_rc) = val else {
+        let Value::Dict(ref map_rc) = val else {
             panic!("expected dict");
         };
         let map = map_rc.borrow();
@@ -6916,7 +7003,7 @@ let restored = fs.exists("Cargo.toml");
         let sb_val = VM::new_with_sandbox(false)
             .run(compile_source(sandbox_src).unwrap())
             .unwrap();
-        let Value::Dict(sb_rc) = sb_val else {
+        let Value::Dict(ref sb_rc) = sb_val else {
             panic!("expected dict");
         };
         let sb = sb_rc.borrow();
@@ -6989,7 +7076,7 @@ let after_v = after 2ms { ticks + 100 };
 }
 "#;
         let core_val = VM::new().run(compile_source(core_src).unwrap()).unwrap();
-        let Value::Dict(c_rc) = core_val else {
+        let Value::Dict(ref c_rc) = core_val else {
             panic!("expected dict");
         };
         let c = c_rc.borrow();
@@ -7204,7 +7291,7 @@ log.json(false);
         vm.set_current_dir(canon_dir.clone());
         vm.set_sandbox_root(canon_dir.clone());
         let res = vm.run(compile_source(src).unwrap()).unwrap();
-        let Value::Dict(m_rc) = res else {
+        let Value::Dict(ref m_rc) = res else {
             panic!("expected dict");
         };
         let m = m_rc.borrow();
@@ -7418,7 +7505,7 @@ ui.close();
 }
 "##;
         let ui_val = VM::new().run(compile_source(ui_src).unwrap()).unwrap();
-        let Value::Dict(u_rc) = ui_val else {
+        let Value::Dict(ref u_rc) = ui_val else {
             panic!("expected dict");
         };
         let u = u_rc.borrow();
@@ -7526,7 +7613,7 @@ let split_wr = sandbox(write: ["sub"], read: true) {
                 .unwrap(),
             )
             .unwrap();
-        let Value::List(l) = denied else {
+        let Value::List(ref l) = denied else {
             panic!("expected list");
         };
         let b = l.borrow();
@@ -7555,7 +7642,7 @@ let blocked_cwd = sandbox(read: false) { try { os.cwd(); false } catch e { true 
                 .unwrap(),
             )
             .unwrap();
-        let Value::List(cl) = cwd_res else {
+        let Value::List(ref cl) = cwd_res else {
             panic!("expected list");
         };
         assert!(cl.borrow()[0].equals(&Value::from_str(".")));
@@ -7617,7 +7704,7 @@ push(log_list, outer_caught);
 log_list
 "#;
         let out = vm.run(compile_source(src).unwrap()).unwrap();
-        let Value::List(l) = out else {
+        let Value::List(ref l) = out else {
             panic!("expected list");
         };
         let items = l.borrow();
@@ -7656,7 +7743,7 @@ let x = xml.parse("<root attr=\"1\"");
 [h.tag, h.text, x.tag, x.text]
 "#,
         );
-        let Value::List(l) = html_res else {
+        let Value::List(ref l) = html_res else {
             panic!("expected list");
         };
         assert!(l.borrow()[0].equals(&Value::from_str("#document")));
@@ -7674,7 +7761,7 @@ fn f(x) {
 f(42)
 "#,
         );
-        let Value::Str(s) = tag_res else {
+        let Value::Str(ref s) = tag_res else {
             panic!("expected redacted string");
         };
         assert!(!s.contains("supersecret123"));
@@ -7784,7 +7871,7 @@ import cli;
 cli.parse(["run", "-1.5", "-a", "--name=ok"])
 "#,
         );
-        let Value::Dict(cd) = cli_res else {
+        let Value::Dict(ref cd) = cli_res else {
             panic!("expected cli dict");
         };
         let Value::List(pos) = &cd.borrow()["positional"] else {
@@ -8372,7 +8459,7 @@ caught
         let caught = VM::new()
             .run(compile_source(try_join_src).unwrap())
             .unwrap();
-        let Value::Str(msg) = caught else {
+        let Value::Str(ref msg) = caught else {
             panic!("expected string error, got {:?}", caught);
         };
         assert!(msg.contains("boom"), "expected 'boom', got '{}'", msg);
@@ -8392,7 +8479,7 @@ try {
         let nested_caught = VM::new()
             .run(compile_source(nested_try_src).unwrap())
             .unwrap();
-        let Value::Str(nmsg) = nested_caught else {
+        let Value::Str(ref nmsg) = nested_caught else {
             panic!("expected string error, got {:?}", nested_caught);
         };
         assert!(nmsg.contains("deep_boom"), "got '{}'", nmsg);
@@ -8568,7 +8655,7 @@ let gfx_exports_ok = is_fn(gfx.rect_alpha)
                 .unwrap(),
             )
             .unwrap();
-        let Value::List(flags) = res else {
+        let Value::List(ref flags) = res else {
             panic!("expected list, got {:?}", res);
         };
         for (idx, flag) in flags.borrow().iter().enumerate() {
@@ -8960,7 +9047,7 @@ let _m2 = match 3 { 1..5 => \"a\", 3 => \"b\", 2..4 => \"c\", 1..5 => \"d\", _ =
                 .unwrap(),
             )
             .unwrap();
-        let Value::List(flags) = sem_res else {
+        let Value::List(ref flags) = sem_res else {
             panic!("expected list, got {:?}", sem_res);
         };
         for (i, f) in flags.borrow().iter().enumerate() {
@@ -10253,7 +10340,7 @@ test.assert_eq(evs[0].id, "ib");
         uvm.set_current_dir(ui_dir.clone());
         uvm.set_sandbox_root(ui_dir.clone());
         let coords = uvm.run(compile_source(ui_script).unwrap()).unwrap();
-        let Value::List(cl) = coords else { panic!("expected list") };
+        let Value::List(ref cl) = coords else { panic!("expected list") };
         let cv = cl.borrow();
         let rx = match cv[0] { Value::Int(i) => i as i32, _ => unreachable!() };
         let ry = match cv[1] { Value::Int(i) => i as i32, _ => unreachable!() };
@@ -11421,7 +11508,7 @@ let _ = with audio.tone(440.0, 20) as scoped_s {
             vm.set_current_dir(dir.to_path_buf());
             vm.set_sandbox_root(dir.to_path_buf());
             let res = vm.run(compile_source(script).unwrap()).unwrap();
-            let value::Value::List(items) = res else {
+            let value::Value::List(ref items) = res else {
                 panic!("expected hash list");
             };
             let bor = items.borrow();
@@ -11889,7 +11976,7 @@ sleep(260);
             let v = vm
                 .run(compile_source("import sys; sys.backends()").unwrap())
                 .unwrap();
-            let value::Value::Dict(d) = v else {
+            let value::Value::Dict(ref d) = v else {
                 panic!("sys.backends() did not return dict");
             };
             assert!(d.borrow().contains_key("gfx"));
@@ -12004,7 +12091,7 @@ import fs;
             let entry_bytes = parsed.read_logical("main.ask").unwrap().unwrap();
             let proto = compile_source(&String::from_utf8(entry_bytes).unwrap()).unwrap();
             let res = vm.run(proto).unwrap();
-            let value::Value::Dict(d) = res else {
+            let value::Value::Dict(ref d) = res else {
                 panic!("expected dict from bundled run");
             };
             let b = d.borrow();
@@ -12045,6 +12132,7 @@ import fs;
             Permissions::sandboxed(),
             None,
             true,
+            ExplicitLimits::default(),
         )
         .unwrap();
 
@@ -12322,5 +12410,496 @@ import fs;
         assert!(close_frame.contains("\"diagnostics\":[]"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v0201_security_and_panics_regressions() {
+        modules::reset_runtime_state();
+
+        // 1. Internal opcodes cannot be shadowed by user globals (__check_needs, __close_resource, __sleep_checked)
+        let shadow_needs = r#"
+let __check_needs = fn(caps) { return true; };
+needs("net");
+"#;
+        let err = VM::new_with_sandbox(true)
+            .run(compile_source(shadow_needs).unwrap())
+            .unwrap_err();
+        assert!(err.contains("needs") || err.contains("net"), "got: {}", err);
+
+        let shadow_with = r#"
+let closed = false;
+struct Res {
+    x,
+    fn close(self) { closed = true; }
+}
+let __close_resource = fn(x) { return false; };
+with Res(1) as r {
+    let y = r.x;
+}
+closed
+"#;
+        let res = VM::new_with_sandbox(true)
+            .run(compile_source(shadow_with).unwrap())
+            .unwrap();
+        assert!(matches!(res, Value::Bool(true)));
+
+        // 2. Forging __* private handle fields via SetAttr is blocked
+        let forge_handle = r#"
+import fs;
+struct Boxed { __id }
+let b = Boxed(1);
+b.__id = 999;
+"#;
+        let err = VM::new_with_sandbox(true)
+            .run(compile_source(forge_handle).unwrap())
+            .unwrap_err();
+        assert!(
+            err.contains("internal field") || err.contains("private field"),
+            "got: {}",
+            err
+        );
+
+        // 3. Closure policy attenuation cannot escape sandbox { ... }
+        let closure_policy_src = r#"
+import sys;
+let leaked = unit;
+sandbox(env: false) {
+    leaked = fn() { return sys.env("PATH"); };
+}
+leaked()
+"#;
+        let mut perms_env = Permissions::sandboxed();
+        perms_env.allow_env = Some(vec!["PATH".to_string()]);
+        let mut cvm = VM::new_with_sandbox(true);
+        cvm.set_permissions(perms_env);
+        let err = cvm.run(compile_source(closure_policy_src).unwrap()).unwrap_err();
+        assert!(err.contains("sys.env") || err.contains("disabled"), "got: {}", err);
+
+        // 4. test.assert_err cannot swallow fatal instruction limit errors
+        let fatal_swallow = r#"
+import test;
+test.assert_err(fn() {
+    while true {}
+});
+"#;
+        let mut fvm = VM::new_with_sandbox(true);
+        let mut p_lim = Permissions::sandboxed();
+        p_lim.max_instructions = Some(5_000);
+        fvm.set_permissions(p_lim);
+        let err = fvm.run(compile_source(fatal_swallow).unwrap()).unwrap_err();
+        assert!(err.contains("instruction limit"), "got: {}", err);
+
+        // 5. Path hardening: __askcache__, mixed slashes, executable/script writes blocked
+        let tmp = std::env::temp_dir().join(format!("askane_v0201_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("__askcache__")).unwrap();
+        std::fs::write(tmp.join("__askcache__").join("poison.askc"), b"bad").unwrap();
+        let mut p_rw = Permissions::sandboxed();
+        p_rw.allow_read = Some(vec![tmp.clone()]);
+        p_rw.allow_write = Some(vec![tmp.clone()]);
+        let mut svm = VM::new_with_sandbox(true);
+        svm.set_permissions(p_rw);
+        svm.set_sandbox_root(tmp.clone());
+        svm.set_current_dir(tmp.clone());
+        assert!(svm.resolve_read_path("__askcache__/poison.askc").is_err());
+        assert!(svm.resolve_write_path("__askcache__/poison.askc").is_err());
+        assert!(svm.resolve_read_path("/\\server\\share\\x").is_err());
+        assert!(svm.resolve_read_path("\\/server/share/x").is_err());
+        assert!(svm.resolve_read_path("CON .txt").is_err());
+        let bad_write_ask = r#"
+import fs;
+fs.write_text("evil.ask", "println(1);");
+"#;
+        assert!(svm.run(compile_source(bad_write_ask).unwrap()).is_err());
+
+        // 6. SSRF validator blocks loopback/link-local/RFC1918/IPv4-mapped unless explicitly IP-allowlisted
+        let mut net_wild = Permissions::sandboxed();
+        net_wild.allow_net = Some(Vec::new());
+        let mut nvm = VM::new_with_sandbox(true);
+        nvm.set_permissions(net_wild);
+        assert!(nvm.resolve_and_validate_addr("127.0.0.1", 80).is_err());
+        assert!(nvm.resolve_and_validate_addr("169.254.169.254", 80).is_err());
+        assert!(nvm.resolve_and_validate_addr("10.0.0.1", 80).is_err());
+        assert!(nvm.resolve_and_validate_addr("::ffff:127.0.0.1", 80).is_err());
+        assert!(nvm.resolve_and_validate_addr("::1", 80).is_err());
+        assert!(nvm.check_host_port("[::1]evil:80").is_err());
+
+        let mut net_explicit = Permissions::sandboxed();
+        net_explicit.allow_net = Some(vec!["127.0.0.1".to_string()]);
+        nvm.set_permissions(net_explicit);
+        assert!(nvm.resolve_and_validate_addr("127.0.0.1", 8080).is_ok());
+        assert!(nvm.resolve_and_validate_addr("169.254.169.254", 80).is_err());
+
+        // 7. URL validation & log redaction/sanitization
+        let url_log_script = r#"
+import url;
+import log;
+import json;
+import test;
+
+let bad_url = false;
+try { url.parse("https://[::1]garbage:443/x"); } catch e { bad_url = true; }
+test.assert(bad_url);
+let bad_port = false;
+try { url.parse("https://example.com:0/x"); } catch e { bad_port = true; }
+test.assert(bad_port);
+
+let line = log.format("info", "auth Basic dXNlcjpwYXNz url https://alice:secret@host/p\nfake");
+test.assert(!line.contains("dXNlcjpwYXNz"));
+test.assert(!line.contains("alice:secret"));
+test.assert(!line.contains("\n"));
+
+log.json(true);
+let ctrl_s = json.parse("\"hi\\u0007there\"");
+let jline = log.format("info", ctrl_s);
+log.json(false);
+test.assert(!jline.contains("\\u{"));
+test.assert(jline.contains("\\u0007"));
+"#;
+        VM::new_with_sandbox(true)
+            .run(compile_source(url_log_script).unwrap())
+            .unwrap();
+
+        // 8. Non-panicking regressions: deep Value drop, math.clamp NaN, toml UTF-8 + cycle, sort NaN/mixed, buffer.blit i64::MIN
+        let mut deep = Value::Int(1);
+        for _ in 0..4000 {
+            deep = Value::List(std::rc::Rc::new(std::cell::RefCell::new(vec![deep])));
+        }
+        drop(deep);
+
+        let panics_script = r#"
+import math;
+import toml;
+import buffer;
+import test;
+
+let nan = math.sqrt(-1.0);
+test.assert_err(fn() { math.clamp(1.0, nan, 2.0); });
+test.assert_err(fn() { sort([1, "a"]); });
+test.assert_err(fn() { sort([1.0, nan]); });
+
+// Multibyte UTF-8 near closing """ in toml.parse must not panic
+let parsed = toml.parse("s = \"\"\"привет мир\nстрока\"\"\"");
+test.assert(parsed.s.contains("привет"));
+
+// Cyclic dict in toml.stringify returns clean error
+let cyc = #{ a: 1 };
+cyc["self"] = cyc;
+test.assert_err(fn() { toml.stringify(cyc); });
+
+// buffer.blit with i64::MIN and huge buffer.copy_from count must not panic
+let b1 = buffer.new("u8", 16);
+let b2 = buffer.new("u8", 16);
+let imin = -9223372036854775807 - 1;
+buffer.blit(b1, 4, 4, imin, imin, b2, 4, 4, imin, imin, 4, 4);
+test.assert_err(fn() { buffer.copy_from(b1, 0, b2, 0, 9223372036854775800); });
+"#;
+        VM::new_with_sandbox(true)
+            .run(compile_source(panics_script).unwrap())
+            .unwrap();
+
+        // 9. OOM pre-charge enforcement under --max-mem=2 MiB
+        let oom_script = r#"
+import cubemap;
+cubemap.from_colors([255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0], [128, 128, 128], 1024);
+"#;
+        let mut oom_vm = VM::new_with_sandbox(true);
+        let mut p_mem = Permissions::sandboxed();
+        p_mem.max_memory_bytes = Some(2 * 1024 * 1024);
+        oom_vm.set_permissions(p_mem);
+        let err = oom_vm.run(compile_source(oom_script).unwrap()).unwrap_err();
+        assert!(err.contains("memory budget") || err.contains("E_BUDGET"), "got: {}", err);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v0201_fuzz_zero_panic() {
+        modules::reset_runtime_state();
+        let mut rng: u64 = 0x5EED_2026_0201;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let media_opts = media::image::DecodeOpts::default();
+        let budget = std::sync::Arc::new(budget::BudgetCore::new(
+            Some(4 * 1024 * 1024),
+            Some(4 * 1024 * 1024),
+        ));
+
+        for i in 0..120usize {
+            let len = (next_u64() as usize) % 256;
+            let mut raw = vec![0u8; len];
+            for b in &mut raw {
+                *b = (next_u64() & 0xFF) as u8;
+            }
+            // Inject format magic headers on rotating iterations to reach deeper parser paths
+            match i % 8 {
+                0 if raw.len() >= 8 => raw[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n"),
+                1 if raw.len() >= 2 => raw[..2].copy_from_slice(&[0xFF, 0xD8]),
+                2 if raw.len() >= 2 => raw[..2].copy_from_slice(b"BM"),
+                3 if raw.len() >= 4 => raw[..4].copy_from_slice(b"qoif"),
+                4 if raw.len() >= 6 => raw[..6].copy_from_slice(b"GIF89a"),
+                5 if raw.len() >= 12 => {
+                    raw[..4].copy_from_slice(b"RIFF");
+                    raw[8..12].copy_from_slice(b"WAVE");
+                }
+                _ => {}
+            }
+            let text = String::from_utf8_lossy(&raw).into_owned();
+
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = compile_source(&text);
+                let _ = lsp::parse_json(&text);
+                let _ = media::image::decode_image_bytes(&raw, &media_opts, Some(&budget), None);
+                let _ = media::audio::wav::decode_wav_sound(&raw, None, Some(&budget), None);
+                let mut vm = VM::new_with_sandbox(true);
+                let mut p = Permissions::sandboxed();
+                p.max_memory_bytes = Some(2 * 1024 * 1024);
+                p.max_instructions = Some(50_000);
+                vm.set_permissions(p);
+                let _ = modules::toml::parse_toml_str(&mut vm, &text);
+            }));
+            assert!(res.is_ok(), "Fuzz iteration {} panicked!", i);
+        }
+    }
+
+    #[test]
+    fn test_v0201_stage3_dx_ergonomics() {
+        modules::reset_runtime_state();
+        let src = format!(
+            "\u{FEFF}{}",
+            r#"
+import bytes;
+import cli;
+import datetime;
+import http;
+import image;
+import json;
+import regex;
+import task;
+import term;
+import toml;
+import buffer;
+
+// 1. Keywords as dict keys and attributes
+let cfg = #{ loop: true, from: "alpha", in: 7, return: "ok" };
+let kw_ok = cfg.loop == true && cfg.from == "alpha" && cfg.in == 7 && cfg.return == "ok";
+
+// 2. has() on set + ergonomic methods on str/list/bytes/dict/range/buffer/image
+let s_set = set(["a", "b"]);
+let has_ok = has(s_set, "a") && !has(s_set, "z") && !s_set.is_empty();
+
+let str_ok = !"hi".is_empty()
+    && "".is_empty()
+    && "abc".reverse() == "cba"
+    && "привет".byte_len() == 12
+    && "42".to_int() == 42
+    && "3.5".to_float() == 3.5
+    && "bad".try_int() == unit
+    && "ok".encode_utf8().decode_utf8() == "ok";
+
+let lst = [10, 20, 30, 40];
+let list_ok = lst.first() == 10
+    && lst.last() == 40
+    && !lst.is_empty()
+    && [].is_empty()
+    && lst.count(|x| x >= 20) == 3
+    && lst.find_index(|x| x == 30) == 2
+    && len(lst.enumerate()) == 4
+    && lst.flat_map(|x| [x, x + 1]).len() == 8
+    && len(lst.partition(|x| x <= 20)[0]) == 2
+    && len(lst.take_while(|x| x < 30)) == 2
+    && len(lst.drop_while(|x| x < 30)) == 2;
+
+let raw_b = bytes.encode_utf8("AZ");
+let bytes_ok = bytes.decode_utf8(raw_b) == "AZ"
+    && raw_b.to_hex() == "415a"
+    && !raw_b.is_empty()
+    && raw_b.decode_utf8_lossy() == "AZ";
+
+let d1 = #{ a: 1 };
+let d2 = d1.merge(#{ b: 2 });
+let d_clear = #{ x: 9 };
+d_clear.clear();
+let dict_ok = d2.a == 1 && d2.b == 2 && d1.b == unit && d_clear.is_empty();
+
+let r = range(2, 6);
+let range_ok = r.len() == 4 && !r.is_empty() && r.contains(3) && !r.contains(6) && r.to_list() == [2, 3, 4, 5];
+
+let buf = buffer.new("u32", 4);
+let buf_ok = buf.len() == 4 && buf.byte_len() == 16 && buf.elem_type() == "u32" && !buf.is_empty();
+
+let img = image.new(8, 4);
+let img_ok = img.width() == 8 && img.height() == 4 && img.format() == "rgba8" && img.has_alpha() && !img.is_animated() && img.frames() == 1 && len(img.digest()) == 64;
+
+// 3. cli.parse with schema and --k=v
+let p = cli.parse(["--verbose", "--out=a.txt", "-n", "5", "pos1"], #{ flags: ["verbose"], options: ["n", "out"] });
+let cli_ok = p.flags.verbose == true && p.flags.out == true && p.options.out == "a.txt" && p.options.n == "5" && p.positional == ["pos1"] && p.command == "pos1";
+
+// 4. datetime.format %% and parse_iso with space, fractional seconds & TZ offset
+let ts_base = datetime.parse_iso("2026-05-01 12:30:45.500+02:00");
+let ts_utc = datetime.parse_iso("2026-05-01T10:30:45Z");
+let dt_ok = ts_base == ts_utc && datetime.format(ts_utc, "%%Y=%Y") == "%Y=2026";
+
+// 5. json.stringify pretty + toml.stringify struct
+let pretty_j = json.stringify(#{ b: 2, a: 1 }, true);
+struct Cfg { host = "localhost", port = 8080 }
+let toml_s = toml.stringify(Cfg {});
+let serde_ok = pretty_j.contains("\n  \"a\": 1") && toml_s.contains("host = \"localhost\"") && toml_s.contains("port = 8080");
+
+// 6. regex captures, alternation, inline (?i), word boundary, \D
+let caps = regex.captures("(?i)user=([a-z]+)(?::(\\d+))?", "USER=Alice:42");
+let rx_ok = caps != unit
+    && caps[1] == "Alice"
+    && caps[2] == "42"
+    && regex.is_match("\\b(cat|dog)\\b", "the dog ran")
+    && !regex.is_match("\\b(cat|dog)\\b", "hotdog")
+    && regex.find("\\D+", "123abc456") == "abc";
+
+// 7. term.is_tty returns bool
+let term_ok = is_bool(term.is_tty());
+
+// 8. http.request rejects invalid method & non-https scheme
+let http_err = try { http.request("TRACE", "https://example.com"); "" } catch e { e };
+let http_ok = http_err.contains("unsupported HTTP method");
+
+// 9. Green task shared local upvalue across yield_now()
+fn test_shared_upval() {
+    let shared = 0;
+    let worker = task.spawn(|| {
+        shared = shared + 10;
+        task.yield_now();
+        shared = shared + 5;
+        shared
+    });
+    task.yield_now();
+    shared = shared + 1;
+    let w_res = task.join(worker);
+    shared == 16 && w_res == 16
+}
+let upval_ok = test_shared_upval();
+
+#{
+    kw_ok: kw_ok,
+    has_ok: has_ok,
+    str_ok: str_ok,
+    list_ok: list_ok,
+    bytes_ok: bytes_ok,
+    dict_ok: dict_ok,
+    range_ok: range_ok,
+    buf_ok: buf_ok,
+    img_ok: img_ok,
+    cli_ok: cli_ok,
+    dt_ok: dt_ok,
+    serde_ok: serde_ok,
+    rx_ok: rx_ok,
+    term_ok: term_ok,
+    http_ok: http_ok,
+    upval_ok: upval_ok,
+}
+"#
+        );
+        let mut vm = VM::new_with_sandbox(true);
+        let res = vm.run(compile_source(&src).unwrap()).unwrap();
+        let Value::Dict(ref d) = res else {
+            panic!("expected dict result, got: {:?}", res);
+        };
+        for (k, v) in d.borrow().iter() {
+            assert!(matches!(v, Value::Bool(true)), "subcheck '{}' failed: {:?}", k, v);
+        }
+
+        // 10. sys.exit(code) allowed in CLI sandbox & runs defer; denied when cli_exit_allowed=false
+        let exit_src = r#"
+import sys;
+let ran = false;
+fn main() {
+    defer { ran = true; }
+    sys.exit(7);
+}
+main();
+"#;
+        let mut vm_deny = VM::new_with_sandbox(true);
+        let deny_err = vm_deny.run(compile_source(exit_src).unwrap()).unwrap_err();
+        assert!(deny_err.contains("disabled"), "got: {}", deny_err);
+
+        let mut vm_cli = VM::new_with_sandbox(true);
+        vm_cli.set_cli_exit_allowed(true);
+        let _ = vm_cli.run(compile_source(exit_src).unwrap());
+        assert_eq!(vm_cli.take_exit_code(), Some(7));
+        let ran_val = vm_cli.run(compile_source("ran").unwrap()).unwrap();
+        assert!(matches!(ran_val, Value::Bool(true)), "defer did not run: {:?}", ran_val);
+
+        // 11. cli.parse() with 0 args uses VM script args when allow_sys_args is set
+        let mut vm_args = VM::new_with_sandbox(true);
+        let mut p_args = Permissions::sandboxed();
+        p_args.allow_sys_args = true;
+        vm_args.set_permissions(p_args);
+        vm_args.set_script_args(vec!["--flag".to_string(), "file.txt".to_string()]);
+        let args_res = vm_args
+            .run(
+                compile_source(
+                    "import cli; let p = cli.parse(unit, #{ flags: [\"flag\"] }); p.flags.flag && p.positional[0] == \"file.txt\"",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(args_res, Value::Bool(true)), "got: {:?}", args_res);
+    }
+
+    #[test]
+    fn test_v0201_registry_signatures_and_arity() {
+        registry::check_registry_integrity().expect("registry integrity check failed");
+
+        assert_eq!(
+            registry::parse_signature_arity_bounds("sys.exit([code]) -> unit"),
+            Ok((0, Some(1)))
+        );
+        assert_eq!(
+            registry::parse_signature_arity_bounds("range(start_or_end, [end]) -> list"),
+            Ok((1, Some(2)))
+        );
+        assert_eq!(
+            registry::parse_signature_arity_bounds("path.join(parts...) -> str"),
+            Ok((1, None))
+        );
+        assert_eq!(
+            registry::parse_signature_arity_bounds("postfx.snapshot([surface, format]) -> bytes"),
+            Ok((0, Some(2)))
+        );
+        assert!(registry::parse_signature_arity_bounds("bad.fn(a, b)").is_err());
+        assert!(registry::parse_signature_arity_bounds("bad.fn([opt], req) -> unit").is_err());
+
+        let ok_src = r#"
+import datetime;
+import geom;
+import path;
+import procgen;
+let r1 = len(range(3)) == 3 && len(range(1, 4)) == 3;
+let c1 = count([1, 2, 3]) == 3 && count([1, 2, 3], fn(x) { x > 1 }) == 2;
+let d1 = type_of(datetime.utc_now()) == "str" && type_of(datetime.from_timestamp(0)) == "dict";
+let g1 = type_of(geom.rot90(geom.vec2(1.0, 0.0), 1)) == "vec2";
+let p1 = type_of(procgen.hash2d(1, 2, 42)) == "int";
+let j1 = len(path.join("a", "b", "c")) >= 5;
+r1 && c1 && d1 && g1 && p1 && j1
+"#;
+        let mut vm = VM::new_with_sandbox(true);
+        let ok = vm.run(compile_source(ok_src).unwrap()).unwrap();
+        assert!(matches!(ok, Value::Bool(true)), "got: {:?}", ok);
+
+        for bad_call in [
+            "range()",
+            "range(1, 2, 3)",
+            "count()",
+            "import path; path.join()",
+            "import geom; geom.rot90(geom.vec2(1.0, 0.0))",
+        ] {
+            let mut err_vm = VM::new_with_sandbox(true);
+            let res = err_vm.run(compile_source(bad_call).unwrap());
+            assert!(res.is_err(), "expected error for '{}', got {:?}", bad_call, res);
+        }
     }
 }

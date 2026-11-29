@@ -86,7 +86,13 @@ impl Cubemap {
             } else {
                 expected_size = Some(img.width);
             }
-            decoded_faces.push(img.to_argb_u32_vec());
+            let face_bytes = (img.width as u64)
+                .saturating_mul(img.height as u64)
+                .saturating_mul(4);
+            let argb = vm
+                .budget_core()
+                .with_temp_charge(face_bytes, || Ok(img.to_argb_u32_vec()))?;
+            decoded_faces.push(argb);
         }
 
         let size = expected_size.unwrap_or(1);

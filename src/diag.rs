@@ -9,7 +9,7 @@ pub const ALL_CODES: &[&str] = &[
     "E0501", "E0502", "E0503", "E0504", "E0505", "E0506", "E0507", "E0508", "E0509", "E0510",
     "E0511", "E0512", "E0513", "E0514", "E0515", "E0520", "E0521", "E0530", "E0531", "E0532",
     "E0533", "E0540", "E0550", "E0551", "E0552", "E0560", "E0561", "E0562", "E0563", "E0564",
-    "E0565", "W0101", "W0102", "W0501", "W0502",
+    "E0565", "W0101", "W0102", "W0106", "W0107", "W0109", "W0501", "W0502",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -538,6 +538,9 @@ pub fn explain_code(code: &str) -> Option<(&'static str, &'static str)> {
         "E0563" => ("Asset missing in hermetic bundle", "Requested asset path is not present in the mounted ASKANE-PAK bundle."),
         "E0564" => ("Unsafe ASKANE-PAK entry path", "Bundle entry path contains traversal, reserved Windows names, control chars, or case collision."),
         "E0565" => ("Static asset path escapes sandbox", "Compile-time literal asset path contains traversal, device name, NUL byte, or invalid prefix."),
+        "W0106" => ("Shared glTF child node across multiple parents", "A glTF node appeared in more than one parent's children array; duplicate references are skipped to preserve a strict tree."),
+        "W0107" => ("Auto-normalized non-unit mesh normals", "Mesh vertex normals had non-unit length and were normalized during verification."),
+        "W0109" => ("Ignored optional glTF extension", "The glTF asset declared an optional extension that is not used by the software loader."),
         "W0501" => ("Dynamic asset path cannot be verified statically", "Asset loader called with a non-literal path; run with explicit capabilities or inspect paths manually."),
         "W0502" => ("Literal asset path missing on disk", "Static asset path did not exist on disk at check time (ignore if supplied by a mounted bundle at runtime)."),
         _ => return None,

@@ -3,7 +3,15 @@ use crate::value::Value;
 use crate::vm::VM;
 
 pub fn module() -> Value {
-    build_module("http", &[("get", http_get), ("post", http_post)], &[])
+    build_module(
+        "http",
+        &[
+            ("get", http_get),
+            ("post", http_post),
+            ("request", http_request),
+        ],
+        &[],
+    )
 }
 
 #[cfg(windows)]
@@ -17,7 +25,11 @@ mod winhttp {
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
+    const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x0000_0800;
+    const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x0000_2000;
 
     #[link(name = "winhttp")]
     unsafe extern "system" {
@@ -91,76 +103,36 @@ mod winhttp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    struct ParsedUrl {
-        is_https: bool,
-        host: String,
-        port: u16,
-        path: String,
-    }
-
-    fn parse_url(url: &str) -> Result<ParsedUrl, String> {
-        if url.len() > 8192
-            || url
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-        {
-            return Err("Invalid URL characters or URL size".to_string());
-        }
-        let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
-            (true, r)
-        } else {
-            return Err("Only https:// URLs are allowed".to_string());
-        };
-
-        let rest = rest.split('#').next().unwrap_or(rest);
-        let (host_port, path) = match rest.find(['/', '?']) {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, "/"),
-        };
-
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => {
-                let port_num: u16 = p
-                    .parse()
-                    .map_err(|_| format!("Invalid port in URL: '{}'", p))?;
-                (h.to_string(), port_num)
-            }
-            None => (host_port.to_string(), if is_https { 443 } else { 80 }),
-        };
-
-        if host.is_empty() || host.contains('@') || port == 0 {
-            return Err("Empty host in URL".to_string());
-        }
-
-        Ok(ParsedUrl {
-            is_https,
-            host,
-            port,
-            path: if path.starts_with('?') {
-                format!("/{}", path)
-            } else {
-                path.to_string()
-            },
-        })
-    }
-
     pub fn request(
+        vm: &mut crate::vm::VM,
         method: &str,
         url: &str,
         headers: Option<&str>,
         body: Option<&[u8]>,
+        timeout_override_ms: Option<u64>,
     ) -> Result<Value, String> {
-        let parsed = parse_url(url)?;
+        let parsed = crate::platform::linux_tls::parse_https_url(url)?;
         if body.is_some_and(|b| b.len() > 32 * 1024 * 1024)
             || headers.is_some_and(|h| h.len() > 64 * 1024)
         {
             return Err("HTTP request size limit exceeded".to_string());
         }
-        let agent = to_wide("Askane/0.1");
+        let _ = vm.resolve_and_validate_addr(&parsed.host, parsed.port)?;
+        if let Some(b) = body {
+            vm.charge_io(b.len())?;
+        }
+        let agent = to_wide("Askane/0.20");
         let host_w = to_wide(&parsed.host);
         let method_w = to_wide(method);
         let path_w = to_wide(&parsed.path);
         let headers_w = headers.map(to_wide);
+
+        let rem_ms = vm.remaining_timeout_ms();
+        let req_cap = timeout_override_ms.unwrap_or(10_000).clamp(1, 60_000);
+        let resolve_ms = rem_ms.map(|r| r.min(5000).min(req_cap).max(1)).unwrap_or(5000.min(req_cap)) as i32;
+        let connect_ms = rem_ms.map(|r| r.min(5000).min(req_cap).max(1)).unwrap_or(5000.min(req_cap)) as i32;
+        let send_ms = rem_ms.map(|r| r.min(req_cap).max(1)).unwrap_or(req_cap) as i32;
+        let recv_ms = rem_ms.map(|r| r.min(req_cap).max(1)).unwrap_or(req_cap) as i32;
 
         unsafe {
             let session = WinHttpOpen(
@@ -173,9 +145,28 @@ mod winhttp {
             if session.is_null() {
                 return Err("WinHttpOpen failed".to_string());
             }
-            if WinHttpSetTimeouts(session, 5000, 5000, 10000, 10000) == 0 {
+            if WinHttpSetTimeouts(session, resolve_ms, connect_ms, send_ms, recv_ms) == 0 {
                 WinHttpCloseHandle(session);
                 return Err("Could not configure HTTP timeouts".to_string());
+            }
+            let tls12_13: u32 =
+                WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+            let tls12_only: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            if WinHttpSetOption(
+                session,
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                (&tls12_13 as *const u32).cast(),
+                4,
+            ) == 0
+                && WinHttpSetOption(
+                    session,
+                    WINHTTP_OPTION_SECURE_PROTOCOLS,
+                    (&tls12_only as *const u32).cast(),
+                    4,
+                ) == 0
+            {
+                WinHttpCloseHandle(session);
+                return Err("Could not enforce TLS 1.2+ protocol policy".to_string());
             }
 
             let connect = WinHttpConnect(session, host_w.as_ptr(), parsed.port, 0);
@@ -184,11 +175,6 @@ mod winhttp {
                 return Err(format!("WinHttpConnect failed for '{}'", parsed.host));
             }
 
-            let flags = if parsed.is_https {
-                WINHTTP_FLAG_SECURE
-            } else {
-                0
-            };
             let req = WinHttpOpenRequest(
                 connect,
                 method_w.as_ptr(),
@@ -196,7 +182,7 @@ mod winhttp {
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),
-                flags,
+                WINHTTP_FLAG_SECURE,
             );
             if req.is_null() {
                 WinHttpCloseHandle(connect);
@@ -243,25 +229,101 @@ mod winhttp {
                 std::ptr::null_mut(),
             );
 
+            let mut resp_hdr_map = new_dict_with_capacity(8);
+            let mut raw_hdr_bytes: u32 = 0;
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &mut raw_hdr_bytes,
+                std::ptr::null_mut(),
+            );
+            if raw_hdr_bytes > 0 && raw_hdr_bytes <= 128 * 1024 {
+                let u16_len = (raw_hdr_bytes as usize).div_ceil(2);
+                let mut hdr_buf = vec![0u16; u16_len];
+                if WinHttpQueryHeaders(
+                    req,
+                    WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                    std::ptr::null(),
+                    hdr_buf.as_mut_ptr() as *mut c_void,
+                    &mut raw_hdr_bytes,
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    let used = ((raw_hdr_bytes as usize) / 2).min(hdr_buf.len());
+                    let raw_text = String::from_utf16_lossy(&hdr_buf[..used]);
+                    for line in raw_text.split("\r\n").skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let key = k.trim().to_ascii_lowercase();
+                            let val = v.trim();
+                            if !key.is_empty() && resp_hdr_map.len() < 256 {
+                                if let Some(Value::Str(existing)) = resp_hdr_map.get(&key) {
+                                    let combined = format!("{}, {}", existing, val);
+                                    resp_hdr_map.insert(key, Value::from_str(combined));
+                                } else {
+                                    resp_hdr_map.insert(key, Value::from_str(val));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
             let mut resp_bytes = Vec::new();
             loop {
+                if let Err(e) = vm.check_timeout() {
+                    WinHttpCloseHandle(req);
+                    WinHttpCloseHandle(connect);
+                    WinHttpCloseHandle(session);
+                    return Err(e);
+                }
                 let mut avail: u32 = 0;
-                if WinHttpQueryDataAvailable(req, &mut avail) == 0 || avail == 0 {
+                if WinHttpQueryDataAvailable(req, &mut avail) == 0 {
+                    WinHttpCloseHandle(req);
+                    WinHttpCloseHandle(connect);
+                    WinHttpCloseHandle(session);
+                    return Err("HTTP response read error (WinHttpQueryDataAvailable)".to_string());
+                }
+                if avail == 0 {
                     break;
                 }
-                if resp_bytes.len().saturating_add(avail as usize) > MAX_BODY_BYTES {
+                let to_read = (avail as usize).min(256 * 1024);
+                if resp_bytes.len().saturating_add(to_read) > MAX_BODY_BYTES {
                     WinHttpCloseHandle(req);
                     WinHttpCloseHandle(connect);
                     WinHttpCloseHandle(session);
                     return Err("HTTP response exceeded 32 MB limit".to_string());
                 }
-                let mut chunk = vec![0u8; avail as usize];
+                if let Err(e) = vm.charge_alloc(to_read) {
+                    WinHttpCloseHandle(req);
+                    WinHttpCloseHandle(connect);
+                    WinHttpCloseHandle(session);
+                    return Err(e);
+                }
+                let mut chunk = vec![0u8; to_read];
                 let mut read: u32 = 0;
-                if WinHttpReadData(req, chunk.as_mut_ptr() as *mut c_void, avail, &mut read) == 0
-                    || read == 0
+                if WinHttpReadData(
+                    req,
+                    chunk.as_mut_ptr() as *mut c_void,
+                    to_read as u32,
+                    &mut read,
+                ) == 0
                 {
+                    WinHttpCloseHandle(req);
+                    WinHttpCloseHandle(connect);
+                    WinHttpCloseHandle(session);
+                    return Err("HTTP response read error (WinHttpReadData)".to_string());
+                }
+                if read == 0 {
                     break;
+                }
+                if let Err(e) = vm.charge_io(read as usize) {
+                    WinHttpCloseHandle(req);
+                    WinHttpCloseHandle(connect);
+                    WinHttpCloseHandle(session);
+                    return Err(e);
                 }
                 resp_bytes.extend_from_slice(&chunk[..read as usize]);
             }
@@ -271,15 +333,30 @@ mod winhttp {
             WinHttpCloseHandle(session);
 
             let body_str = String::from_utf8_lossy(&resp_bytes).to_string();
-            let mut map = new_dict_with_capacity(2);
+            let mut map = new_dict_with_capacity(3);
             map.insert("status".to_string(), Value::Int(status_code as i64));
             map.insert("body".to_string(), Value::from_str(body_str));
+            map.insert("headers".to_string(), Value::dict(resp_hdr_map));
             Ok(Value::dict(map))
         }
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+fn is_forbidden_request_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    ) || lower.starts_with("proxy-")
+}
+
 fn format_headers_dict(val: &Value, fn_name: &str) -> Result<String, String> {
     match val {
         Value::Dict(d) => {
@@ -292,14 +369,26 @@ fn format_headers_dict(val: &Value, fn_name: &str) -> Result<String, String> {
                 {
                     return Err(format!("http.{}(): invalid header name {:?}", fn_name, k));
                 }
+                if is_forbidden_request_header(k) {
+                    return Err(format!(
+                        "http.{}(): framing/routing header {:?} cannot be overridden",
+                        fn_name, k
+                    ));
+                }
                 let vs = format!("{}", v);
-                if vs.contains('\r') || vs.contains('\n') || vs.contains('\0') {
+                if vs.chars().any(|c| c.is_control() && c != '\t') {
                     return Err(format!(
                         "http.{}(): invalid header value for {:?}",
                         fn_name, k
                     ));
                 }
                 out.push_str(&format!("{}: {}\r\n", k, vs));
+                if out.len() > 64 * 1024 {
+                    return Err(format!(
+                        "http.{}(): headers exceed 64 KiB limit",
+                        fn_name
+                    ));
+                }
             }
             Ok(out)
         }
@@ -311,37 +400,51 @@ fn format_headers_dict(val: &Value, fn_name: &str) -> Result<String, String> {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 fn dispatch_http_request(
-    vm: &VM,
+    vm: &mut VM,
     method: &str,
     url: &str,
     extra_headers: Option<&str>,
     body: Option<&[u8]>,
+    timeout_override_ms: Option<u64>,
 ) -> Result<Value, String> {
     #[cfg(windows)]
     {
-        let _ = vm;
-        winhttp::request(method, url, extra_headers, body)
+        winhttp::request(vm, method, url, extra_headers, body, timeout_override_ms)
     }
     #[cfg(target_os = "linux")]
     {
         use crate::value::new_dict_with_capacity;
-        let (status, resp_body) = crate::platform::linux_tls::linux_https::request(
+        let (status, resp_body, resp_headers) = crate::platform::linux_tls::linux_https::request(
+            vm,
             method,
             url,
             extra_headers,
             body,
-            |next_url| vm.check_net(next_url),
+            timeout_override_ms,
         )?;
-        let mut map = new_dict_with_capacity(2);
+        let mut hdr_map = new_dict_with_capacity(resp_headers.len());
+        for (k, v) in resp_headers {
+            if let Some(Value::Str(existing)) = hdr_map.get(&k) {
+                let combined = format!("{}, {}", existing, v);
+                hdr_map.insert(k, Value::from_str(combined));
+            } else {
+                hdr_map.insert(k, Value::from_str(v));
+            }
+        }
+        let mut map = new_dict_with_capacity(3);
         map.insert("status".to_string(), Value::Int(status as i64));
         map.insert("body".to_string(), Value::from_str(resp_body));
+        map.insert("headers".to_string(), Value::dict(hdr_map));
         Ok(Value::dict(map))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (vm, method, url, extra_headers, body, timeout_override_ms);
+        Err("E_BACKEND_UNAVAILABLE: http module is not supported on this platform".to_string())
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 fn http_get(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.is_empty() || args.len() > 2 {
         return Err("http.get() expects (url) or (url, headers_dict)".to_string());
@@ -365,10 +468,9 @@ fn http_get(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     } else {
         None
     };
-    dispatch_http_request(vm, "GET", url, headers.as_deref(), None)
+    dispatch_http_request(vm, "GET", url, headers.as_deref(), None, None)
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 fn http_post(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.len() < 2 || args.len() > 3 {
         return Err(
@@ -402,7 +504,7 @@ fn http_post(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let header = if args.len() == 3 {
         match &args[2] {
             Value::Str(s) => {
-                if s.chars().any(char::is_control) {
+                if s.chars().any(|c| c.is_control() && c != '\t') {
                     return Err("Invalid Content-Type".to_string());
                 }
                 format!("Content-Type: {}\r\n", s)
@@ -418,15 +520,106 @@ fn http_post(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     } else {
         "Content-Type: application/json\r\n".to_string()
     };
-    dispatch_http_request(vm, "POST", url, Some(&header), Some(body))
+    dispatch_http_request(vm, "POST", url, Some(&header), Some(body), None)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
-fn http_get(_vm: &mut VM, _args: &[Value]) -> Result<Value, String> {
-    Err("E_BACKEND_UNAVAILABLE: http module is not supported on this platform".to_string())
-}
+fn http_request(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() < 2 || args.len() > 3 {
+        return Err("http.request() expects (method, url, [opts])".to_string());
+    }
+    let raw_method = match &args[0] {
+        Value::Str(s) => s.trim().to_ascii_uppercase(),
+        other => {
+            return Err(format!(
+                "http.request() expects string method, got '{}'",
+                other.type_name()
+            ));
+        }
+    };
+    if !matches!(
+        raw_method.as_str(),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+    ) {
+        return Err(format!(
+            "http.request(): unsupported HTTP method {:?} (allowed: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS)",
+            raw_method
+        ));
+    }
+    let url = match &args[1] {
+        Value::Str(s) => s.as_str(),
+        other => {
+            return Err(format!(
+                "http.request() expects a string url, got '{}'",
+                other.type_name()
+            ));
+        }
+    };
+    if !url.starts_with("https://") {
+        return Err("Only https:// URLs are allowed".to_string());
+    }
+    vm.check_net(url)?;
+    vm.check_timeout()?;
 
-#[cfg(not(any(windows, target_os = "linux")))]
-fn http_post(_vm: &mut VM, _args: &[Value]) -> Result<Value, String> {
-    Err("E_BACKEND_UNAVAILABLE: http module is not supported on this platform".to_string())
+    let mut headers: Option<String> = None;
+    let mut body_owned: Option<Vec<u8>> = None;
+    let mut timeout_ms: Option<u64> = None;
+
+    if let Some(opts) = args.get(2) {
+        match opts {
+            Value::Unit => {}
+            Value::Dict(d) => {
+                let map = d.borrow();
+                for (k, v) in map.iter() {
+                    match k.as_str() {
+                        "headers" => {
+                            if !matches!(v, Value::Unit) {
+                                headers = Some(format_headers_dict(v, "request")?);
+                            }
+                        }
+                        "body" => match v {
+                            Value::Unit => {}
+                            Value::Str(s) => body_owned = Some(s.as_bytes().to_vec()),
+                            Value::Bytes(b) => body_owned = Some(b.as_ref().clone()),
+                            other => {
+                                return Err(format!(
+                                    "http.request() opts.body must be str or bytes, got '{}'",
+                                    other.type_name()
+                                ));
+                            }
+                        },
+                        "timeout_ms" => match v {
+                            Value::Unit => {}
+                            Value::Int(n) if *n >= 1 && *n <= 60_000 => {
+                                timeout_ms = Some(*n as u64);
+                            }
+                            _ => {
+                                return Err(
+                                    "http.request() opts.timeout_ms must be int in 1..=60000"
+                                        .to_string(),
+                                );
+                            }
+                        },
+                        other => {
+                            return Err(format!("http.request(): unknown option '{}'", other));
+                        }
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "http.request() opts must be a dict, got '{}'",
+                    other.type_name()
+                ));
+            }
+        }
+    }
+
+    dispatch_http_request(
+        vm,
+        &raw_method,
+        url,
+        headers.as_deref(),
+        body_owned.as_deref(),
+        timeout_ms,
+    )
 }

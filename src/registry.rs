@@ -117,11 +117,16 @@ pub const KEYWORDS: &[KeywordDoc] = &[
 pub const GLOBAL_BUILTINS: &[(&str, &str, &str)] = &[
     ("print", "print(...args) -> unit", "Write space-separated formatted values to stdout without a trailing newline"),
     ("println", "println(...args) -> unit", "Write space-separated formatted values to stdout followed by newline"),
-    ("read_line", "read_line() -> str", "Read one bounded line from stdin"),
+    ("eprint", "eprint(...args) -> unit", "Write space-separated formatted values to stderr without a trailing newline"),
+    ("eprintln", "eprintln(...args) -> unit", "Write space-separated formatted values to stderr followed by newline"),
+    ("read_line", "read_line() -> str", "Read one bounded line from stdin (returns \"\" on EOF)"),
+    ("read_line_opt", "read_line_opt() -> str | unit", "Read one bounded line from stdin, returning `unit` on EOF"),
+    ("stdin_read_all", "stdin_read_all() -> str", "Read all bounded UTF-8 text from stdin (up to 16 MiB)"),
+    ("stdin_read_bytes", "stdin_read_bytes() -> bytes", "Read all bounded raw bytes from stdin (up to 16 MiB)"),
     ("len", "len(x) -> int", "Return element, char, or byte length of str/bytes/list/dict/set/range"),
     ("push", "push(list, val) -> unit", "Append an item to the end of a mutable list"),
     ("pop", "pop(list) -> any", "Remove and return the last element of a list"),
-    ("range", "range(end) | range(start, end) -> range", "Construct a lazy half-open integer range"),
+    ("range", "range(start_or_end, [end]) -> range", "Construct a lazy half-open integer range"),
     ("map", "map(seq, fn) -> list", "Transform each element using a function"),
     ("filter", "filter(seq, pred) -> list", "Keep elements where `pred(item)` is truthy"),
     ("reduce", "reduce(seq, init, fn) -> any", "Fold a sequence from left to right starting from `init`"),
@@ -153,7 +158,7 @@ pub const GLOBAL_BUILTINS: &[(&str, &str, &str)] = &[
     ("last", "last(seq) -> any | unit", "Return last element of sequence or `unit`"),
     ("is_empty", "is_empty(seq) -> bool", "Return true when collection/string has zero elements"),
     ("find_index", "find_index(seq, pred) -> int | unit", "Return 0-based index of first matching element"),
-    ("count", "count(seq, pred) -> int", "Count elements satisfying predicate"),
+    ("count", "count(seq, [pred]) -> int", "Count items in sequence or items satisfying predicate"),
     ("partition", "partition(seq, pred) -> list", "Split sequence into `[matching, non_matching]`"),
     ("flat_map", "flat_map(seq, fn) -> list", "Map and flatten one level"),
     ("take_while", "take_while(seq, pred) -> list", "Take prefix while `pred` holds"),
@@ -286,51 +291,51 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("audio", "sink_name", "audio.sink_name() -> str", "Return active backend sink name (waveout, alsa, null, virtual)"),
     fd("audio", "state", "audio.state() -> dict", "Return active mixer metrics (voices, clock_ms, sample_rate, sink)"),
     fd("audio", "poll_errors", "audio.poll_errors() -> list", "Drain bounded audio underrun/fallback/device-stopped event queue"),
-    fdc("audio", "load", "audio.load(path, [opts]) -> Sound", "Load WAV sound asset via asset cache & decode bounds", "--allow-read"),
-    fdc("audio", "stream", "audio.stream(path, [opts]) -> Music", "Open bounded streaming music handle", "--allow-read"),
-    fdc("audio", "music_load", "audio.music_load(path, [opts]) -> Music", "Alias for audio.stream()", "--allow-read"),
-    fd("audio", "music_play", "audio.music_play(music) -> unit", "Start or resume a music stream"),
+    fdc("audio", "load", "audio.load(path_or_bytes, [opts]) -> Sound", "Load WAV sound asset from path or bytes with decode bounds", "--allow-read"),
+    fdc("audio", "stream", "audio.stream(path_or_bytes, [opts]) -> Music", "Open bounded streaming music handle from path or bytes", "--allow-read"),
+    fdc("audio", "music_load", "audio.music_load(path_or_bytes, [opts]) -> Music", "Alias for audio.stream()", "--allow-read"),
+    fd("audio", "music_play", "audio.music_play(music, [opts]) -> unit", "Start or resume a music stream"),
     fd("audio", "music_stop", "audio.music_stop(music) -> unit", "Stop music stream playback and rewind"),
     fd("audio", "music_pause", "audio.music_pause(music) -> unit", "Pause music stream preserving position"),
     fd("audio", "music_resume", "audio.music_resume(music) -> unit", "Resume paused music stream"),
     fd("audio", "music_seek", "audio.music_seek(music, ms) -> unit", "Seek streaming music position in milliseconds"),
     fd("audio", "music_position_ms", "audio.music_position_ms(music) -> int", "Return current music playback position in milliseconds"),
     fd("audio", "music_duration_ms", "audio.music_duration_ms(music) -> int", "Return total music duration in milliseconds"),
-    fd("audio", "music_set_volume", "audio.music_set_volume(music, vol) -> unit", "Set music stream gain (0.0..4.0)"),
+    fd("audio", "music_set_volume", "audio.music_set_volume(music, volume) -> unit", "Set music stream gain (0.0..4.0)"),
     fd("audio", "music_set_loop", "audio.music_set_loop(music, loop) -> unit", "Enable or disable looping on music stream"),
-    fd("audio", "music_set_loop_points", "audio.music_set_loop_points(music, start_ms, end_ms) -> unit", "Configure sub-range loop points in milliseconds"),
-    fd("audio", "music_fade_to", "audio.music_fade_to(music, vol, ms) -> unit", "Linearly fade music gain over `ms` milliseconds"),
+    fd("audio", "music_set_loop_points", "audio.music_set_loop_points(music, start_frame, end_frame) -> unit", "Configure sub-range loop points in sample frames"),
+    fd("audio", "music_fade_to", "audio.music_fade_to(music, target_vol, ms, [stop_on_finish]) -> unit", "Linearly fade music gain over `ms` milliseconds"),
     fd("audio", "music_state", "audio.music_state(music) -> str", "Return music state (stopped, playing, paused)"),
     fd("audio", "music_close", "audio.music_close(music) -> unit", "Close music stream and refund budget"),
-    fd("audio", "from_samples", "audio.from_samples(samples, rate, channels) -> Sound", "Construct Sound from normalized f32 sample list or f32 Buffer"),
-    fd("audio", "tone", "audio.tone(freq, dur_ms, [wave, amp, rate]) -> Sound", "Synthesize deterministic band-limited waveform (sine/square/saw/tri)"),
-    fd("audio", "noise", "audio.noise(dur_ms, [seed, amp, rate]) -> Sound", "Synthesize deterministic seeded white noise Sound"),
-    fd("audio", "render_offline", "audio.render_offline(dur_ms, [rate, gain]) -> Sound", "Render current virtual/offline mixer graph deterministically to PCM Sound"),
-    fd("audio", "bus", "audio.bus(name) -> Bus", "Lookup or open named mixer bus handle"),
-    fd("audio", "bus_new", "audio.bus_new(name, [parent]) -> Bus", "Create custom mixer sub-bus"),
-    fd("audio", "bus_set_volume", "audio.bus_set_volume(bus, vol) -> unit", "Set bus gain"),
+    fd("audio", "from_samples", "audio.from_samples(samples, [sample_rate_or_opts, channels]) -> Sound", "Construct Sound from normalized f32 sample list or f32 Buffer"),
+    fd("audio", "tone", "audio.tone(freq_hz, ms, [opts]) -> Sound", "Synthesize deterministic waveform (`waveform`, `volume` in opts)"),
+    fd("audio", "noise", "audio.noise(ms, [opts]) -> Sound", "Synthesize deterministic seeded white/pink noise Sound"),
+    fd("audio", "render_offline", "audio.render_offline(sound, [opts]) -> Sound | dict", "Render Sound deterministically offline to Sound or PCM/WAV dict"),
+    fd("audio", "bus", "audio.bus(name_or_id) -> Bus", "Lookup or open named mixer bus handle"),
+    fd("audio", "bus_new", "audio.bus_new(name, [opts]) -> Bus", "Create custom mixer sub-bus"),
+    fd("audio", "bus_set_volume", "audio.bus_set_volume(bus, volume) -> unit", "Set bus gain"),
     fd("audio", "bus_set_mute", "audio.bus_set_mute(bus, muted) -> unit", "Mute or unmute mixer bus"),
-    fd("audio", "bus_set_effect", "audio.bus_set_effect(bus, kind, opts) -> unit", "Attach DSP filter (lowpass/echo/compressor) to bus"),
+    fd("audio", "bus_set_effect", "audio.bus_set_effect(bus, effect) -> unit", "Attach DSP filter dict (lowpass/echo/compressor) or unit to bus"),
     fd("audio", "bus_stop_all", "audio.bus_stop_all(bus) -> unit", "Stop all active voices routed through bus"),
-    fd("audio", "play", "audio.play(sound_or_path, [opts]) -> Voice", "Play Sound handle (mixer) or legacy WAV file (under read sandbox)"),
-    fd("audio", "play_at", "audio.play_at(sound, x, y, z, [opts]) -> Voice", "Spawn 3D spatialized audio voice"),
-    fd("audio", "stop", "audio.stop() -> unit", "Stop legacy audio playback"),
-    fd("audio", "stop_all", "audio.stop_all() -> unit", "Stop all active mixer voices"),
-    fd("audio", "pause_all", "audio.pause_all() -> unit", "Pause all active mixer voices"),
-    fd("audio", "resume_all", "audio.resume_all() -> unit", "Resume all paused mixer voices"),
-    fd("audio", "set_listener", "audio.set_listener(x, y, z, [fx, fy, fz, ux, uy, uz]) -> unit", "Set 3D spatial audio listener pose"),
+    fd("audio", "play", "audio.play(sound_or_music_or_path, [opts]) -> Voice", "Play Sound/Music handle (mixer) or legacy WAV file (under read sandbox)"),
+    fd("audio", "play_at", "audio.play_at(sound, x_or_pos3, [y_or_opts, z, opts]) -> Voice", "Spawn 3D spatialized audio voice via vec3 or `(x, y, z)`"),
+    fd("audio", "stop", "audio.stop([handle]) -> unit", "Stop voice/music/bus handle or legacy playback"),
+    fd("audio", "stop_all", "audio.stop_all([bus]) -> unit", "Stop all active mixer voices or voices on bus"),
+    fd("audio", "pause_all", "audio.pause_all([bus]) -> unit", "Pause all active mixer voices or voices on bus"),
+    fd("audio", "resume_all", "audio.resume_all([bus]) -> unit", "Resume all paused mixer voices or voices on bus"),
+    fd("audio", "set_listener", "audio.set_listener(opts_or_pos3, [forward, rolloff, max_dist]) -> unit", "Set 3D spatial audio listener pose"),
     fd("audio", "clock_ms", "audio.clock_ms() -> int", "Return mixer clock in milliseconds"),
     fd("audio", "tick", "audio.tick(ms) -> int", "Advance VirtualSink mixer deterministically by `ms` milliseconds"),
     fd("audio", "voice_stop", "audio.voice_stop(voice) -> unit", "Stop active voice handle"),
     fd("audio", "voice_pause", "audio.voice_pause(voice) -> unit", "Pause active voice handle"),
     fd("audio", "voice_resume", "audio.voice_resume(voice) -> unit", "Resume paused voice handle"),
-    fd("audio", "voice_set_volume", "audio.voice_set_volume(voice, vol) -> unit", "Adjust active voice gain"),
+    fd("audio", "voice_set_volume", "audio.voice_set_volume(voice, volume) -> unit", "Adjust active voice gain"),
     fd("audio", "voice_set_pan", "audio.voice_set_pan(voice, pan) -> unit", "Set stereo pan (-1.0..1.0)"),
     fd("audio", "voice_set_pitch", "audio.voice_set_pitch(voice, pitch) -> unit", "Set playback pitch multiplier (0.25..4.0)"),
     fd("audio", "voice_set_loop", "audio.voice_set_loop(voice, loop) -> unit", "Toggle looping on active voice"),
-    fd("audio", "voice_set_loop_points", "audio.voice_set_loop_points(voice, start_ms, end_ms) -> unit", "Set voice loop sub-range in ms"),
-    fd("audio", "voice_fade_to", "audio.voice_fade_to(voice, vol, ms) -> unit", "Linearly ramp voice gain"),
-    fd("audio", "voice_set_pos3", "audio.voice_set_pos3(voice, x, y, z) -> unit", "Update 3D position of playing voice"),
+    fd("audio", "voice_set_loop_points", "audio.voice_set_loop_points(voice, start_frame, end_frame) -> unit", "Set voice loop sub-range in sample frames"),
+    fd("audio", "voice_fade_to", "audio.voice_fade_to(voice, target_vol, ms, [stop_on_finish]) -> unit", "Linearly ramp voice gain"),
+    fd("audio", "voice_set_pos3", "audio.voice_set_pos3(voice, pos3_or_x, [y, z]) -> unit", "Update 3D position of playing voice"),
     fd("audio", "voice_is_playing", "audio.voice_is_playing(voice) -> bool", "Return true if voice is currently active"),
     fd("audio", "voice_position_ms", "audio.voice_position_ms(voice) -> int", "Return playback cursor in ms"),
     fd("audio", "ENGINE_RATE", "audio.ENGINE_RATE: int", "Internal stereo mixer sample rate (48000 Hz)"),
@@ -350,8 +355,8 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("base64", "decode_url_bytes", "base64.decode_url_bytes(text) -> bytes", "Decode URL-safe Base64 to raw bytes"),
 
     // binary
-    fd("binary", "pack", "binary.pack(fmt, ...vals) -> bytes", "Pack typed integers/floats according to format string (<, >, u16/i32/f32/...)"),
-    fd("binary", "unpack", "binary.unpack(fmt, bytes, [offset]) -> list", "Unpack binary fields according to format string"),
+    fd("binary", "pack", "binary.pack(fmt, [...vals]) -> bytes", "Pack typed integers/floats according to format string (<, >, u16/i32/f32/...)"),
+    fd("binary", "unpack", "binary.unpack(fmt, bytes) -> list", "Unpack binary fields according to format string"),
     fd("binary", "read_u16_le", "binary.read_u16_le(bytes, offset) -> int", "Read little-endian u16"),
     fd("binary", "read_u16_be", "binary.read_u16_be(bytes, offset) -> int", "Read big-endian u16"),
     fd("binary", "read_u32_le", "binary.read_u32_le(bytes, offset) -> int", "Read little-endian u32"),
@@ -374,22 +379,25 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("binary", "write_f64_le", "binary.write_f64_le(val) -> bytes", "Encode little-endian f64 bytes"),
 
     // buffer
-    fd("buffer", "new", "buffer.new(kind, count) -> Buffer", "Allocate budget-tracked typed binary buffer (\"u8\", \"i32\", \"u32\", \"f32\")"),
+    fd("buffer", "new", "buffer.new(kind_or_len, [len]) -> Buffer", "Allocate budget-tracked typed binary buffer (\"u8\", \"i32\", \"u32\", \"f32\")"),
     fd("buffer", "len", "buffer.len(buf) -> int", "Return element count in typed buffer"),
     fd("buffer", "byte_len", "buffer.byte_len(buf) -> int", "Return raw byte length of typed buffer"),
     fd("buffer", "elem_type", "buffer.elem_type(buf) -> str", "Return element type tag (\"u8\", \"i32\", \"u32\", \"f32\")"),
     fd("buffer", "get", "buffer.get(buf, idx) -> int | float", "Read element with bounds check"),
     fd("buffer", "set", "buffer.set(buf, idx, val) -> unit", "Write element with bounds check"),
     fd("buffer", "fill", "buffer.fill(buf, val) -> unit", "Fill all elements of buffer with constant"),
-    fd("buffer", "fill_rgba", "buffer.fill_rgba(buf, r, g, b, a) -> unit", "Fill u32/u8 pixel buffer with packed RGBA8"),
-    fd("buffer", "blit", "buffer.blit(dst, dst_off, src, src_off, count) -> unit", "Bounds-checked element block copy"),
-    fd("buffer", "copy_from", "buffer.copy_from(buf, list_or_buf, [offset]) -> unit", "Copy values into typed buffer"),
-    fd("buffer", "slice", "buffer.slice(buf, start, end) -> Buffer", "Copy sub-range into a new typed buffer"),
+    fd("buffer", "fill_rgba", "buffer.fill_rgba(buf, argb_or_r, [g, b, a]) -> Buffer", "Fill u32/u8 pixel buffer with packed ARGB or RGBA components"),
+    fd("buffer", "blit", "buffer.blit(dst, dst_w, dst_h, dst_x, dst_y, src, src_w, src_h, [src_x, src_y, copy_w, copy_h]) -> unit", "Clipped 2D block copy between pixel buffers"),
+    fd("buffer", "copy_from", "buffer.copy_from(dst, dst_off, src, [src_off, count]) -> unit", "Copy element range between typed buffers"),
+    fd("buffer", "slice", "buffer.slice(buf, start, [end]) -> Buffer", "Copy sub-range into a new typed buffer"),
     fd("buffer", "clone", "buffer.clone(buf) -> Buffer", "Duplicate typed buffer respecting memory budget"),
     fd("buffer", "as_bytes", "buffer.as_bytes(buf) -> bytes", "Copy underlying little-endian buffer bytes"),
-    fd("buffer", "from_bytes", "buffer.from_bytes(kind, bytes) -> Buffer", "Construct typed buffer from aligned raw bytes"),
+    fd("buffer", "from_bytes", "buffer.from_bytes(bytes, [elem_type]) -> Buffer", "Construct typed buffer from aligned raw bytes"),
 
     // bytes
+    fd("bytes", "encode_utf8", "bytes.encode_utf8(text) -> bytes", "Encode UTF-8 string into raw bytes"),
+    fd("bytes", "decode_utf8", "bytes.decode_utf8(bytes) -> str", "Decode strict UTF-8 bytes into string"),
+    fd("bytes", "decode_utf8_lossy", "bytes.decode_utf8_lossy(bytes) -> str", "Decode UTF-8 bytes replacing invalid sequences with U+FFFD"),
     fd("bytes", "from_utf8", "bytes.from_utf8(bytes) -> str", "Decode strict UTF-8 bytes into string"),
     fd("bytes", "from_utf8_lossy", "bytes.from_utf8_lossy(bytes) -> str", "Decode UTF-8 replacing invalid sequences with U+FFFD"),
     fd("bytes", "to_utf8", "bytes.to_utf8(text) -> bytes", "Convert string into UTF-8 bytes"),
@@ -409,7 +417,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("channel", "is_closed", "channel.is_closed(ch) -> bool", "Return true if channel is closed"),
 
     // cli
-    fd("cli", "parse", "cli.parse([argv]) -> dict", "Parse CLI flags (`--k=v`, `-f`) and positional args into `{flags, args}`"),
+    fd("cli", "parse", "cli.parse([argv], [schema]) -> dict", "Parse CLI flags (`--k=v`, `-f`) and positional args into `{command, flags, options, positional}`"),
     fd("cli", "has_flag", "cli.has_flag(parsed, name) -> bool", "Check if boolean or value flag is present"),
 
     // clipboard
@@ -417,16 +425,16 @@ pub const FN_DOCS: &[FnDoc] = &[
     fdc("clipboard", "set_text", "clipboard.set_text(text) -> unit", "Write plain UTF-8 text to system clipboard (256 KiB cap)", "--allow-clipboard"),
 
     // collections
-    fd("collections", "deque", "collections.deque([items]) -> Deque", "Double-ended queue with O(1) push/pop ends"),
+    fd("collections", "deque", "collections.deque([items, maxlen]) -> Deque", "Double-ended queue with optional capacity bound and O(1) ends"),
     fd("collections", "counter", "collections.counter([seq]) -> Counter", "Frequency multiset with `most_common` and `total`"),
     fd("collections", "priority_queue", "collections.priority_queue() -> PriorityQueue", "Min-heap priority queue ordering `(priority, value)` entries"),
     fd("collections", "groupby", "collections.groupby(seq, key_fn) -> dict", "Group sequence items by computed key string"),
-    fd("collections", "window", "collections.window(seq, size) -> list", "Sliding fixed-size windows over sequence"),
+    fd("collections", "window", "collections.window(seq, size, [step]) -> list", "Sliding windows over sequence with optional step (default 1)"),
     fd("collections", "first", "collections.first(seq) -> any | unit", "First item or `unit`"),
     fd("collections", "last", "collections.last(seq) -> any | unit", "Last item or `unit`"),
     fd("collections", "is_empty", "collections.is_empty(seq) -> bool", "Return true when sequence is empty"),
     fd("collections", "find_index", "collections.find_index(seq, pred) -> int | unit", "Return first index matching predicate"),
-    fd("collections", "count", "collections.count(seq, pred) -> int", "Count items satisfying predicate"),
+    fd("collections", "count", "collections.count(seq, [pred]) -> int", "Count items in sequence or items satisfying predicate"),
     fd("collections", "partition", "collections.partition(seq, pred) -> list", "Split items into `[pass, fail]` lists"),
     fd("collections", "flat_map", "collections.flat_map(seq, fn) -> list", "Map items and flatten lists one level"),
     fd("collections", "take_while", "collections.take_while(seq, pred) -> list", "Take leading items matching predicate"),
@@ -451,8 +459,8 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("crypto", "constant_time_eq", "crypto.constant_time_eq(a, b) -> bool", "Fixed-timing byte/string comparison"),
     fd("crypto", "random_key", "crypto.random_key() -> bytes", "Generate 32-byte OS CSPRNG key"),
     fd("crypto", "random_bytes", "crypto.random_bytes(n) -> bytes", "Generate `n` bytes from OS CSPRNG"),
-    fd("crypto", "seal", "crypto.seal(key, plaintext, [aad]) -> bytes", "Encrypt with ChaCha20-Poly1305 AEAD and fresh nonce"),
-    fd("crypto", "open", "crypto.open(key, ciphertext, [aad]) -> bytes", "Authenticate and decrypt ChaCha20-Poly1305 payload"),
+    fd("crypto", "seal", "crypto.seal(key_32, nonce_12, plaintext, [aad]) -> bytes", "Encrypt with ChaCha20-Poly1305 AEAD using 32-byte key and 12-byte nonce"),
+    fd("crypto", "open", "crypto.open(key_32, nonce_12, ciphertext, [aad]) -> bytes", "Authenticate and decrypt ChaCha20-Poly1305 payload"),
 
     // csv
     fd("csv", "parse", "csv.parse(text, [delim]) -> list", "Parse RFC-4180 CSV rows into list of lists"),
@@ -460,18 +468,18 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("csv", "stringify", "csv.stringify(rows, [delim]) -> str", "Serialize rows or dicts back to CSV text"),
 
     // cubemap
-    fd("cubemap", "load", "cubemap.load(px, nx, py, ny, pz, nz) -> Cubemap", "Load 6 equal square power-of-two face images into a Cubemap",),
-    fd("cubemap", "from_colors", "cubemap.from_colors(size, faces_colors) -> Cubemap", "Synthesize procedural gradient/solid Cubemap handle"),
-    fd("cubemap", "sample", "cubemap.sample(cube, dx, dy, dz) -> list", "Sample normalized RGB directional reflection/skybox color"),
+    fdc("cubemap", "load", "cubemap.load(paths_or_px, [nx, py, ny, pz, nz]) -> Cubemap", "Load 6 equal square power-of-two face images into a Cubemap", "--allow-read"),
+    fd("cubemap", "from_colors", "cubemap.from_colors(px, nx, py, ny, pz, nz, [size]) -> Cubemap", "Synthesize procedural solid/gradient Cubemap handle from 6 colors"),
+    fd("cubemap", "sample", "cubemap.sample(cube, dir_or_x, [y, z]) -> list", "Sample normalized RGBA directional reflection/skybox color"),
     fd("cubemap", "size", "cubemap.size(cube) -> int", "Return face edge size in pixels"),
     fd("cubemap", "close", "cubemap.close(cube) -> unit", "Release Cubemap handle and refund budget"),
     fd("cubemap", "free", "cubemap.free(cube) -> unit", "Alias for cubemap.close()"),
 
     // datetime
-    fd("datetime", "utc_now", "datetime.utc_now() -> int", "Current Unix epoch milliseconds in UTC"),
-    fd("datetime", "from_timestamp", "datetime.from_timestamp(ms) -> dict", "Decompose UTC epoch ms into year/month/day/hour/minute/second"),
-    fd("datetime", "format", "datetime.format(ms, [fmt]) -> str", "Format UTC epoch ms as ISO-8601 or strftime pattern"),
-    fd("datetime", "parse_iso", "datetime.parse_iso(text) -> int", "Parse ISO-8601 UTC date/time string into epoch ms"),
+    fd("datetime", "utc_now", "datetime.utc_now() -> str", "Current UTC date/time formatted as ISO-8601 string"),
+    fd("datetime", "from_timestamp", "datetime.from_timestamp(sec) -> dict", "Decompose Unix epoch seconds into year/month/day/hour/minute/second/iso"),
+    fd("datetime", "format", "datetime.format(sec, fmt) -> str", "Format Unix epoch seconds using strftime pattern"),
+    fd("datetime", "parse_iso", "datetime.parse_iso(text) -> int", "Parse ISO-8601 date/time string into Unix epoch seconds"),
 
     // dialog
     fd("dialog", "info", "dialog.info(title, msg) -> unit", "Show native modal informational dialog (Windows)"),
@@ -490,9 +498,9 @@ pub const FN_DOCS: &[FnDoc] = &[
     fdc("fs", "append", "fs.append(path, content) -> unit", "Append UTF-8 text within write sandbox", "--allow-write"),
     fd("fs", "exists", "fs.exists(path) -> bool", "Check file/dir existence in VFS bundle or read sandbox"),
     fdc("fs", "remove", "fs.remove(path) -> unit", "Remove regular file within write sandbox", "--allow-write"),
-    fdc("fs", "remove_dir", "fs.remove_dir(path) -> unit", "Recursively delete sandboxed directory", "--allow-write"),
+    fdc("fs", "remove_dir", "fs.remove_dir(dir, [recursive]) -> unit", "Delete empty or recursively non-empty sandboxed directory", "--allow-write"),
     fd("fs", "list_dir", "fs.list_dir(path) -> list", "List directory entry names in VFS bundle or sandbox disk"),
-    fdc("fs", "walk", "fs.walk(dir, [opts]) -> list", "Recursively traverse directory respecting symlink and depth caps", "--allow-read"),
+    fdc("fs", "walk", "fs.walk(dir, [max_depth, max_entries]) -> list", "Recursively traverse directory respecting symlink and depth caps", "--allow-read"),
     fdc("fs", "mkdir", "fs.mkdir(path) -> unit", "Create directory and parents inside write sandbox", "--allow-write"),
     fd("fs", "is_dir", "fs.is_dir(path) -> bool", "Check if path is a directory in bundle or disk"),
     fdc("fs", "read_bytes", "fs.read_bytes(path) -> bytes", "Read bounded binary bytes from VFS bundle or disk", "--allow-read"),
@@ -500,11 +508,11 @@ pub const FN_DOCS: &[FnDoc] = &[
     fdc("fs", "read_lines", "fs.read_lines(path, [max_lines]) -> list", "Read bounded list of lines from VFS bundle or disk", "--allow-read"),
     fdc("fs", "write_lines", "fs.write_lines(path, lines) -> unit", "Write lines separated by LF inside write sandbox", "--allow-write"),
     fdc("fs", "open_lines", "fs.open_lines(path) -> LineReader", "Open streaming line reader handle", "--allow-read"),
-    fdc("fs", "open_writer", "fs.open_writer(path) -> FileWriter", "Open buffered streaming file writer inside write sandbox", "--allow-write"),
-    fdc("fs", "write_stream", "fs.write_stream(path) -> FileWriter", "Alias for fs.open_writer()", "--allow-write"),
+    fdc("fs", "open_writer", "fs.open_writer(path, [append]) -> FileWriter", "Open buffered streaming file writer inside write sandbox", "--allow-write"),
+    fdc("fs", "write_stream", "fs.write_stream(path, [append]) -> FileWriter", "Alias for fs.open_writer()", "--allow-write"),
     fdc("fs", "temp_file", "fs.temp_file([prefix]) -> str", "Create unique temp file path inside sandbox", "--allow-write"),
     fdc("fs", "copy", "fs.copy(src, dst) -> unit", "Copy regular file cleanly within sandbox", "--allow-write"),
-    fdc("fs", "copy_dir", "fs.copy_dir(src, dst) -> int", "Copy directory tree safely without following symlinks", "--allow-write"),
+    fdc("fs", "copy_dir", "fs.copy_dir(src, dst, [max_depth]) -> int", "Copy directory tree safely without following symlinks", "--allow-write"),
     fdc("fs", "move", "fs.move(src, dst) -> unit", "Move/rename file within write sandbox", "--allow-write"),
     fd("fs", "size", "fs.size(path) -> int", "Return byte length of file in VFS bundle or disk"),
     fdc("fs", "glob", "fs.glob(pattern) -> list", "Expand sandboxed path glob pattern", "--allow-read"),
@@ -516,11 +524,11 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("geom", "quat", "geom.quat(x, y, z, w) -> Quat", "Construct quaternion `[x, y, z, w]`"),
     fd("geom", "quat_identity", "geom.quat_identity() -> Quat", "Return identity quaternion `[0, 0, 0, 1]`"),
     fd("geom", "quat_axis_angle", "geom.quat_axis_angle(axis, rad) -> Quat", "Build rotation quaternion from axis vector and radians"),
-    fd("geom", "quat_euler", "geom.quat_euler(rx, ry, rz) -> Quat", "Build quaternion from Euler radians"),
+    fd("geom", "quat_euler", "geom.quat_euler(yaw, pitch, roll) -> Quat", "Build quaternion from YXZ Euler radians"),
     fd("geom", "mat4", "geom.mat4(values16) -> Mat4", "Construct 4x4 column-major matrix"),
     fd("geom", "mat4_identity", "geom.mat4_identity() -> Mat4", "Return 4x4 identity matrix"),
-    fd("geom", "mat4_translate", "geom.mat4_translate(x, y, z) -> Mat4", "Build 4x4 translation matrix"),
-    fd("geom", "mat4_scale", "geom.mat4_scale(x, y, z) -> Mat4", "Build 4x4 scale matrix"),
+    fd("geom", "mat4_translate", "geom.mat4_translate(vec3) -> Mat4", "Build 4x4 translation matrix"),
+    fd("geom", "mat4_scale", "geom.mat4_scale(vec3) -> Mat4", "Build 4x4 scale matrix"),
     fd("geom", "mat4_rotate_x", "geom.mat4_rotate_x(rad) -> Mat4", "Build X-axis rotation matrix"),
     fd("geom", "mat4_rotate_y", "geom.mat4_rotate_y(rad) -> Mat4", "Build Y-axis rotation matrix"),
     fd("geom", "mat4_rotate_z", "geom.mat4_rotate_z(rad) -> Mat4", "Build Z-axis rotation matrix"),
@@ -541,7 +549,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("geom", "z", "geom.z(v) -> float", "Extract Z component"),
     fd("geom", "w", "geom.w(v) -> float", "Extract W component"),
     fd("geom", "to_list", "geom.to_list(v) -> list", "Convert vector/quat/mat to plain float list"),
-    fd("geom", "rot90", "geom.rot90(v2) -> Vec2", "Rotate Vec2 90 degrees counter-clockwise"),
+    fd("geom", "rot90", "geom.rot90(v2, quarter_turns) -> Vec2", "Rotate Vec2 by 90-degree quarter steps counter-clockwise"),
     fd("geom", "rotate_vec2", "geom.rotate_vec2(v2, rad) -> Vec2", "Rotate Vec2 by radians"),
     fd("geom", "rotate_vec3", "geom.rotate_vec3(q, v3) -> Vec3", "Rotate 3D vector by quaternion"),
     fd("geom", "deg_to_rad", "geom.deg_to_rad(deg) -> float", "Convert degrees to radians"),
@@ -557,7 +565,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("geom", "conjugate", "geom.conjugate(q) -> Quat", "Quaternion conjugate"),
     fd("geom", "reflect", "geom.reflect(v, normal) -> Vec", "Reflect vector across unit normal"),
     fd("geom", "project", "geom.project(v, onto) -> Vec", "Project vector onto another vector"),
-    fd("geom", "transform", "geom.transform(pos, rot, scale) -> dict", "Create TRS transform bundle"),
+    fd("geom", "transform", "geom.transform([pos, rot, scale]) -> dict", "Create identity or TRS transform bundle"),
     fd("geom", "transform_to_mat4", "geom.transform_to_mat4(tf) -> Mat4", "Convert TRS dict into 4x4 matrix"),
     fd("geom", "transform_point", "geom.transform_point(tf, p) -> Vec3", "Transform 3D point by TRS transform"),
     fd("geom", "transform_combine", "geom.transform_combine(parent, child) -> dict", "Compose parent and child TRS transforms"),
@@ -581,7 +589,7 @@ pub const FN_DOCS: &[FnDoc] = &[
 
     // gfx
     fd("gfx", "window", "gfx.window(title, w, h) -> unit", "Open 2D framebuffer window (Win32 / raw Linux X11 / headless)"),
-    fd("gfx", "headless", "gfx.headless(enabled) -> unit", "Enable/disable deterministic headless offscreen window mode"),
+    fd("gfx", "headless", "gfx.headless(enabled, [w, h]) -> unit", "Enable/disable deterministic headless offscreen window mode"),
     fd("gfx", "is_open", "gfx.is_open() -> bool", "Pump window events and report whether window stays open"),
     fd("gfx", "clear", "gfx.clear(r, g, b) -> unit", "Clear active render target to RGB color"),
     fd("gfx", "rect", "gfx.rect(x, y, w, h, r, g, b) -> unit", "Draw filled rectangle"),
@@ -595,16 +603,16 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("gfx", "circle_outline", "gfx.circle_outline(cx, cy, rad, r, g, b) -> unit", "Stroke circle outline"),
     fd("gfx", "width", "gfx.width() -> int", "Return active render target width in pixels"),
     fd("gfx", "height", "gfx.height() -> int", "Return active render target height in pixels"),
-    fdc("gfx", "load_image", "gfx.load_image(path) -> Image", "Load BMP/PNG image via sandbox/bundle VFS", "--allow-read"),
+    fdc("gfx", "load_image", "gfx.load_image(path, [opts]) -> Image", "Load image via sandbox/bundle VFS", "--allow-read"),
     fd("gfx", "draw_image", "gfx.draw_image(img_or_handle, x, y) -> unit", "Blit image or offscreen surface to active target"),
     fd("gfx", "draw_image_keyed", "gfx.draw_image_keyed(img, x, y, r, g, b) -> unit", "Blit image skipping colorkey RGB"),
-    fd("gfx", "draw_sprite_frame", "gfx.draw_sprite_frame(img, dx, dy, fw, fh, frame_idx) -> unit", "Draw cell from uniform sprite grid sheet"),
-    fd("gfx", "draw_sprite_ex", "gfx.draw_sprite_ex(img, dx, dy, opts) -> unit", "Draw sprite with scale, flip, rotation & tint"),
+    fd("gfx", "draw_sprite_frame", "gfx.draw_sprite_frame(img, frame_idx, cols, rows, x, y, [scale]) -> unit", "Draw cell from uniform sprite grid sheet"),
+    fd("gfx", "draw_sprite_ex", "gfx.draw_sprite_ex(img_or_tex, x, y, [opts]) -> unit", "Draw sprite with scale, flip, rotation & tint"),
     fd("gfx", "draw_atlas", "gfx.draw_atlas(atlas, name, x, y, [opts]) -> unit", "Draw packed named sprite from ImageAtlas"),
     fd("gfx", "atlas_rect", "gfx.atlas_rect(atlas, name) -> dict", "Query sub-rectangle metrics for atlas region"),
-    fd("gfx", "make_anim", "gfx.make_anim(frames, fps, [loop]) -> dict", "Create deterministic sprite animation state"),
+    fd("gfx", "make_anim", "gfx.make_anim(frames_or_atlas_or_sheet, [opts_or_fps]) -> int", "Create deterministic sprite animation state handle"),
     fd("gfx", "anim_update", "gfx.anim_update(anim, dt) -> dict", "Advance sprite animation clock by dt"),
-    fd("gfx", "anim_draw", "gfx.anim_draw(img, anim, x, y, [opts]) -> unit", "Render current frame of sprite animation"),
+    fd("gfx", "anim_draw", "gfx.anim_draw(anim, x, y, [opts]) -> unit", "Render current frame of sprite animation"),
     fd("gfx", "anim_frame", "gfx.anim_frame(anim) -> int", "Return current frame index"),
     fd("gfx", "image_width", "gfx.image_width(img_or_handle) -> int", "Return image or surface pixel width"),
     fd("gfx", "image_height", "gfx.image_height(img_or_handle) -> int", "Return image or surface pixel height"),
@@ -625,14 +633,14 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("gfx", "surface_width", "gfx.surface_width(handle) -> int", "Query surface width"),
     fd("gfx", "surface_height", "gfx.surface_height(handle) -> int", "Query surface height"),
     fd("gfx", "surface_from_image", "gfx.surface_from_image(img) -> int", "Copy decoded Image into mutable offscreen surface"),
-    fd("gfx", "draw_to", "gfx.draw_to(handle, [fn]) -> any", "Push offscreen surface/layer as active draw target"),
+    fd("gfx", "draw_to", "gfx.draw_to(surface, callback) -> any", "Push offscreen surface/layer as active draw target"),
     fd("gfx", "draw_surface", "gfx.draw_surface(handle, x, y) -> unit", "Blit offscreen surface onto active target"),
     fd("gfx", "draw_surface_scaled", "gfx.draw_surface_scaled(handle, x, y, w, h) -> unit", "Blit scaled offscreen surface"),
     fd("gfx", "draw_surface_keyed", "gfx.draw_surface_keyed(handle, x, y, r, g, b) -> unit", "Blit offscreen surface with colorkey transparency"),
     fd("gfx", "draw_surface_alpha", "gfx.draw_surface_alpha(handle, x, y, alpha) -> unit", "Blit offscreen surface with global alpha 0..255"),
     fd("gfx", "read_pixel", "gfx.read_pixel(x, y) -> dict", "Inspect pixel RGBA components on active target"),
     fd("gfx", "frame_hash", "gfx.frame_hash() -> str", "Compute deterministic SHA-256 hash over framebuffer for regression tests"),
-    fd("gfx", "layer_new", "gfx.layer_new(w, h, [z, mode]) -> int", "Create compositable sorted layer handle"),
+    fd("gfx", "layer_new", "gfx.layer_new(w, h) -> int", "Create compositable sorted layer handle"),
     fd("gfx", "layer_free", "gfx.layer_free(handle) -> unit", "Release layer handle"),
     fd("gfx", "layer_mode", "gfx.layer_mode(handle, mode) -> unit", "Set blend mode (normal/add/multiply)"),
     fd("gfx", "layer_visible", "gfx.layer_visible(handle, vis) -> unit", "Show or hide layer during composition"),
@@ -640,7 +648,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("gfx", "layer_parallax", "gfx.layer_parallax(handle, px, py) -> unit", "Set camera parallax scroll factors"),
     fd("gfx", "draw_to_layer", "gfx.draw_to_layer(handle, fn) -> any", "Render closure directly onto layer surface"),
     fd("gfx", "compose_layers", "gfx.compose_layers() -> unit", "Composite all visible Z-sorted layers onto main target"),
-    fd("gfx", "set_camera", "gfx.set_camera(x, y, [zoom, rot]) -> unit", "Configure active 2D camera transform"),
+    fd("gfx", "set_camera", "gfx.set_camera(x, y, [zoom, angle]) -> unit", "Configure active 2D camera transform"),
     fd("gfx", "camera", "gfx.camera() -> dict", "Query active camera position/zoom/rotation"),
     fd("gfx", "reset_camera", "gfx.reset_camera() -> unit", "Reset active camera to identity"),
     fd("gfx", "set_camera_shake", "gfx.set_camera_shake(amp, decay) -> unit", "Trigger camera screen shake"),
@@ -651,10 +659,10 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("gfx", "font_bitmap", "gfx.font_bitmap() -> int", "Return built-in 8x8 deterministic bitmap font handle (0)"),
     fdc("gfx", "font_load_bmfont", "gfx.font_load_bmfont(fnt_path) -> int", "Load BMFont `.fnt` font descriptor and glyph atlas", "--allow-read"),
     fd("gfx", "font_free", "gfx.font_free(handle) -> unit", "Release custom BMFont handle"),
-    fd("gfx", "draw_text", "gfx.draw_text(font, x, y, text, r, g, b, [a]) -> unit", "Rasterize bitmap or BMFont glyphs onto active surface/target"),
-    fd("gfx", "measure_text", "gfx.measure_text(font, text) -> dict", "Return pixel width and height metrics for text"),
-    fd("gfx", "text_line_height", "gfx.text_line_height(font) -> int", "Return font line height in pixels"),
-    fd("gfx", "text_width", "gfx.text_width(font, text) -> int", "Return rendered string pixel width"),
+    fd("gfx", "draw_text", "gfx.draw_text(font, x, y, text, size, color, [align]) -> unit", "Rasterize bitmap or BMFont glyphs onto active surface/target"),
+    fd("gfx", "measure_text", "gfx.measure_text(font, text, size) -> dict", "Return pixel width and height metrics for text"),
+    fd("gfx", "text_line_height", "gfx.text_line_height(font, size) -> int", "Return font line height in pixels"),
+    fd("gfx", "text_width", "gfx.text_width(font, text, size) -> int", "Return rendered string pixel width"),
 
     // glob
     fd("glob", "match", "glob.match(pattern, text) -> bool", "Step-bounded glob pattern matcher (`*`, `**`, `?`)"),
@@ -676,13 +684,14 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("html", "text", "html.text(node) -> str", "Extract concatenated inner text from DOM node"),
 
     // http
-    fdc("http", "get", "http.get(url, [headers]) -> dict", "HTTPS GET request (`{status, body}`) via WinHTTP or OpenSSL", "--allow-net"),
-    fdc("http", "post", "http.post(url, body, [content_type_or_headers]) -> dict", "HTTPS POST request via WinHTTP or OpenSSL", "--allow-net"),
+    fdc("http", "get", "http.get(url, [headers]) -> dict", "HTTPS GET request (`{status, body, headers}`) via WinHTTP or OpenSSL", "--allow-net"),
+    fdc("http", "post", "http.post(url, body, [content_type_or_headers]) -> dict", "HTTPS POST request (`{status, body, headers}`) via WinHTTP or OpenSSL", "--allow-net"),
+    fdc("http", "request", "http.request(method, url, [opts]) -> dict", "HTTPS request (`GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS`) with `{body, headers, timeout_ms}`", "--allow-net"),
 
     // image
-    fd("image", "new", "image.new(w, h, [opts]) -> Image", "Allocate blank budget-checked RGBA8/R16F Image"),
-    fd("image", "from_bytes", "image.from_bytes(w, h, bytes, [opts]) -> Image", "Wrap raw pixel bytes into validated Image"),
-    fd("image", "decode", "image.decode(bytes, [opts]) -> Image", "Auto-detect and decode PNG/BMP/QOI/PPM image bytes"),
+    fd("image", "new", "image.new(w, h, [format_or_opts, fill]) -> Image", "Allocate blank budget-checked RGBA8/RGB8/R8/R16 Image"),
+    fd("image", "from_bytes", "image.from_bytes(bytes, w, h, format, [color_space_or_opts]) -> Image", "Wrap raw pixel bytes into validated Image"),
+    fd("image", "decode", "image.decode(bytes, [opts]) -> Image", "Auto-detect and decode PNG/BMP/TGA/QOI/GIF/JPEG image bytes"),
     fdc("image", "load", "image.load(path, [opts]) -> Image", "Load image file directly from VFS or sandbox disk", "--allow-read"),
     fd("image", "info", "image.info(bytes_or_img) -> dict", "Inspect dimensions, pixel format & color space"),
     fd("image", "meta", "image.meta(img) -> dict", "Return metadata dict for Image"),
@@ -694,27 +703,27 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("image", "frame_count", "image.frame_count(img) -> int", "Return animation frame count"),
     fd("image", "frame", "image.frame(img, idx) -> Image", "Extract single animation frame"),
     fd("image", "get_pixel", "image.get_pixel(img, x, y) -> dict", "Sample pixel `{r, g, b, a}`"),
-    fd("image", "to_bytes", "image.to_bytes(img, [format]) -> bytes", "Encode image to PNG/BMP/raw pixel bytes"),
-    fd("image", "convert", "image.convert(img, format, [color_space]) -> Image", "Convert image pixel format cleanly"),
+    fd("image", "to_bytes", "image.to_bytes(img) -> bytes", "Return raw image pixel buffer bytes"),
+    fd("image", "convert", "image.convert(img, format) -> Image", "Convert image pixel format cleanly"),
     fd("image", "to_linear", "image.to_linear(img) -> Image", "Convert sRGB pixels to linear space"),
     fd("image", "to_srgb", "image.to_srgb(img) -> Image", "Convert linear pixels to sRGB"),
     fd("image", "premultiply", "image.premultiply(img) -> Image", "Premultiply RGB channels by alpha"),
     fd("image", "crop", "image.crop(img, x, y, w, h) -> Image", "Crop sub-rectangle into new Image"),
     fd("image", "resize", "image.resize(img, w, h, [filter]) -> Image", "Resize Image using nearest or bilinear sampling"),
-    fd("image", "flip", "image.flip(img, dir) -> Image", "Flip image (`h` or `v`)"),
+    fd("image", "flip", "image.flip(img, [horiz, vert]) -> Image", "Flip image horizontally and/or vertically"),
     fd("image", "flip_x", "image.flip_x(img) -> Image", "Mirror image horizontally"),
     fd("image", "flip_y", "image.flip_y(img) -> Image", "Flip image vertically"),
     fd("image", "rotate", "image.rotate(img, deg) -> Image", "Rotate image by 90/180/270 degrees"),
-    fd("image", "mipmaps", "image.mipmaps(img, [levels]) -> Image", "Generate deterministic mipmap chain"),
+    fd("image", "mipmaps", "image.mipmaps(img) -> int", "Generate deterministic mipmap chain returning level count"),
     fd("image", "mip_count", "image.mip_count(img) -> int", "Return number of mip levels"),
     fd("image", "mip_level", "image.mip_level(img, level) -> Image", "Extract single mip level Image"),
-    fd("image", "mip_digest", "image.mip_digest(img) -> str", "Deterministic hash of full mip chain"),
+    fd("image", "mip_digest", "image.mip_digest(img, level) -> str", "Deterministic hash of specific mip level"),
     fd("image", "height_to_normal", "image.height_to_normal(img, [strength]) -> Image", "Convert grayscale heightmap to tangent-space normal map"),
     fd("image", "texture", "image.texture(img, [opts]) -> Texture", "Promote Image to filterable/wrappable Texture"),
-    fd("image", "sample", "image.sample(tex_or_img, u, v) -> dict", "Sample texture with wrap & filter interpolation"),
+    fd("image", "sample", "image.sample(tex_or_img, u, v, [lod]) -> dict", "Sample texture with wrap & filter interpolation"),
     fd("image", "atlas", "image.atlas(dict_of_images, [pad]) -> Atlas", "Shelf-pack named images deterministically into ImageAtlas"),
     fdc("image", "atlas_from_paths", "image.atlas_from_paths(paths, [pad]) -> Atlas", "Load and pack list of image paths into ImageAtlas", "--allow-read"),
-    fd("image", "sprite_frame", "image.sprite_frame(img, cols, rows, idx) -> Image", "Extract single grid frame"),
+    fd("image", "sprite_frame", "image.sprite_frame(atlas_or_img, key_or_idx, [cols, rows]) -> Image", "Extract single atlas frame or grid sprite cell"),
 
     // ini
     fd("ini", "parse", "ini.parse(text) -> dict", "Parse INI sections and key=value pairs safely"),
@@ -747,14 +756,14 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("kv", "close", "kv.close(db) -> unit", "Flush and close KV store handle"),
 
     // lighting
-    fd("lighting", "point", "lighting.point(x, y, rad, r, g, b, [intensity]) -> dict", "Create 2D point light descriptor"),
-    fd("lighting", "point3d", "lighting.point3d(x, y, z, rad, r, g, b, [intensity]) -> dict", "Create 3D point light descriptor"),
-    fd("lighting", "directional", "lighting.directional(dx, dy, dz, r, g, b, [intensity]) -> dict", "Create normalized directional sun light"),
-    fd("lighting", "spot", "lighting.spot(x, y, dx, dy, cone_deg, rad, r, g, b, [intensity]) -> dict", "Create 2D spotlight cone descriptor"),
-    fd("lighting", "lightmap", "lighting.lightmap(w, h, [ambient]) -> int", "Allocate HDR RGB16F-equivalent lightmap handle"),
-    fd("lighting", "clear", "lighting.clear(lmap, [r, g, b]) -> unit", "Clear lightmap to ambient radiance"),
-    fd("lighting", "apply", "lighting.apply(lmap, lights, [solids]) -> unit", "Accumulate lights with optional DDA hard shadows"),
-    fd("lighting", "composite", "lighting.composite(lmap, target_or_img) -> Image", "Multiply lit radiance onto target surface"),
+    fd("lighting", "point", "lighting.point(x, y, radius, [color, intensity, falloff, cast_shadows]) -> dict", "Create 2D point light descriptor"),
+    fd("lighting", "point3d", "lighting.point3d(x, y, z, radius, [color, intensity, falloff]) -> dict", "Create 3D point light descriptor"),
+    fd("lighting", "directional", "lighting.directional(dx, dy, dz, [color, intensity]) -> dict", "Create normalized directional sun light"),
+    fd("lighting", "spot", "lighting.spot(x, y, dx, dy, radius, inner_deg, outer_deg, [color, intensity, shadows]) -> dict", "Create 2D spotlight cone descriptor"),
+    fd("lighting", "lightmap", "lighting.lightmap(canvas_w, canvas_h, [scale, ambient]) -> Lightmap", "Allocate HDR lightmap handle"),
+    fd("lighting", "clear", "lighting.clear(lightmap, [ambient]) -> unit", "Clear lightmap to ambient radiance"),
+    fd("lighting", "apply", "lighting.apply(lightmap, lights, [solids]) -> unit", "Accumulate lights with optional DDA hard shadows"),
+    fd("lighting", "composite", "lighting.composite(lightmap, [surface, exposure]) -> unit", "Multiply lit radiance onto target surface"),
     fd("lighting", "close", "lighting.close(lmap) -> unit", "Release lightmap handle"),
     fd("lighting", "free", "lighting.free(lmap) -> unit", "Alias for lighting.close()"),
 
@@ -788,9 +797,9 @@ pub const FN_DOCS: &[FnDoc] = &[
     // mem
     fdc("mem", "current_pid", "mem.current_pid() -> int", "Return current Win32 process ID", "--unsafe + ASKANE_ENABLE_UNSAFE_MEM=1"),
     fdc("mem", "find_pid", "mem.find_pid(exe_name) -> int | unit", "Find first matching process ID by name (Windows)", "--unsafe + ASKANE_ENABLE_UNSAFE_MEM=1"),
-    fdc("mem", "open", "mem.open(pid, [writable]) -> MemHandle", "Open process handle for inspection (Windows)", "--unsafe + ASKANE_ENABLE_UNSAFE_MEM=1"),
-    fdc("mem", "close", "mem.close(handle) -> unit", "Close Win32 process handle", "--unsafe + ASKANE_ENABLE_UNSAFE_MEM=1"),
-    fdc("mem", "module_base", "mem.module_base(handle, mod_name) -> int | unit", "Lookup loaded DLL base address", "--unsafe + ASKANE_ENABLE_UNSAFE_MEM=1"),
+    fdc("mem", "open", "mem.open(pid) -> int", "Open target process handle for inspection (Windows)", "--unsafe + ASKANE_ENABLE_UNSAFE_MEM=1"),
+    fdc("mem", "close", "mem.close(handle) -> unit", "Close opaque Win32 process handle", "--unsafe + ASKANE_ENABLE_UNSAFE_MEM=1"),
+    fdc("mem", "module_base", "mem.module_base(pid, mod_name) -> int | unit", "Lookup loaded DLL base address by PID", "--unsafe + ASKANE_ENABLE_UNSAFE_MEM=1"),
     fdc("mem", "read_i32", "mem.read_i32(handle, addr) -> int", "Read 32-bit signed int from process memory", "--unsafe + ASKANE_ENABLE_UNSAFE_MEM=1"),
     fdc("mem", "read_i64", "mem.read_i64(handle, addr) -> int", "Read 64-bit signed int from process memory", "--unsafe + ASKANE_ENABLE_UNSAFE_MEM=1"),
     fdc("mem", "read_f32", "mem.read_f32(handle, addr) -> float", "Read 32-bit float from process memory", "--unsafe + ASKANE_ENABLE_UNSAFE_MEM=1"),
@@ -808,7 +817,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("mesh", "nodes", "mesh.nodes(mesh) -> list", "Return scene node hierarchy metadata"),
     fd("mesh", "materials", "mesh.materials(mesh) -> list", "Return material descriptors"),
     fd("mesh", "warnings", "mesh.warnings(mesh) -> list", "Return loader sanity warnings"),
-    fd("mesh", "flatten", "mesh.flatten(mesh, [out_bufs]) -> dict", "Flatten submeshes/transforms into draw buffers"),
+    fd("mesh", "flatten", "mesh.flatten(model, [material_name]) -> dict", "Flatten submeshes/transforms into draw buffers"),
     fd("mesh", "verify", "mesh.verify(mesh) -> bool", "Validate index bounds, normals & manifold integrity"),
     fd("mesh", "close", "mesh.close(mesh) -> unit", "Release Mesh handle and refund budget"),
     fd("mesh", "free", "mesh.free(mesh) -> unit", "Alias for mesh.close()"),
@@ -820,7 +829,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("nav", "from_terrain", "nav.from_terrain(terrain, max_slope) -> NavGrid", "Construct walkable NavGrid from terrain slope threshold"),
     fd("nav", "set_cost", "nav.set_cost(nav, x, y, cost) -> unit", "Set traversal cost (`< 0` marks blocked cell)"),
     fd("nav", "is_walkable", "nav.is_walkable(nav, x, y) -> bool", "Check if cell is inside grid and walkable"),
-    fd("nav", "find_path", "nav.find_path(nav, sx, sy, gx, gy, [opts]) -> list", "Deterministic A* path search returning `[x, y]` waypoints"),
+    fd("nav", "find_path", "nav.find_path(nav, sx, sy, gx, gy, [diagonal]) -> list", "Deterministic A* path search returning `[x, y]` waypoints"),
     fd("nav", "path_smooth", "nav.path_smooth(nav, path) -> list", "Line-of-sight string-pulling path smoother"),
     fd("nav", "flow_field", "nav.flow_field(nav, gx, gy) -> dict", "Compute BFS/Dijkstra flow direction field toward goal"),
     fd("nav", "info", "nav.info(nav) -> dict", "Return grid dimensions & walkable cell count"),
@@ -828,14 +837,14 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("nav", "free", "nav.free(nav) -> unit", "Alias for nav.close()"),
 
     // net
-    fdc("net", "tcp_listen", "net.tcp_listen(host, port) -> TcpListener", "Bind TCP server socket", "--allow-net"),
+    fdc("net", "tcp_listen", "net.tcp_listen(host_port) -> TcpListener", "Bind TCP server socket on \"host:port\"", "--allow-net"),
     fdc("net", "tcp_accept", "net.tcp_accept(listener, [timeout_ms]) -> TcpStream | unit", "Accept pending client connection", "--allow-net"),
-    fdc("net", "tcp_connect", "net.tcp_connect(host, port, [timeout_ms]) -> TcpStream", "Connect TCP client socket", "--allow-net"),
+    fdc("net", "tcp_connect", "net.tcp_connect(host_port, [timeout_ms]) -> TcpStream", "Connect TCP client socket to \"host:port\"", "--allow-net"),
     fdc("net", "send", "net.send(sock, data) -> int", "Send string or bytes over TCP socket", "--allow-net"),
-    fdc("net", "recv", "net.recv(sock, [max_bytes]) -> bytes", "Receive bounded chunk from TCP stream", "--allow-net"),
-    fdc("net", "udp_bind", "net.udp_bind(host, port) -> UdpSocket", "Bind sandboxed UDP socket", "--allow-net"),
-    fdc("net", "udp_send_to", "net.udp_send_to(sock, data, host, port) -> int", "Send UDP datagram checking host allowlist", "--allow-net"),
-    fdc("net", "udp_recv_from", "net.udp_recv_from(sock, [max_bytes]) -> dict", "Receive UDP datagram `{data, host, port}`", "--allow-net"),
+    fdc("net", "recv", "net.recv(stream, [max_bytes, timeout_ms]) -> bytes", "Receive bounded chunk from TCP stream", "--allow-net"),
+    fdc("net", "udp_bind", "net.udp_bind(host_port) -> UdpSocket", "Bind sandboxed UDP socket on \"host:port\"", "--allow-net"),
+    fdc("net", "udp_send_to", "net.udp_send_to(sock, host_port, data) -> int", "Send UDP datagram to \"host:port\" checking host allowlist", "--allow-net"),
+    fdc("net", "udp_recv_from", "net.udp_recv_from(sock, [max_bytes, timeout_ms]) -> dict", "Receive UDP datagram `{data, addr}`", "--allow-net"),
     fd("net", "local_addr", "net.local_addr(sock) -> str", "Return bound socket address"),
     fd("net", "peer_addr", "net.peer_addr(sock) -> str", "Return connected remote peer address"),
     fd("net", "close", "net.close(sock) -> unit", "Close TCP/UDP socket handle"),
@@ -855,20 +864,20 @@ pub const FN_DOCS: &[FnDoc] = &[
     fdc("os", "args", "os.args() -> list", "Read script CLI arguments after `--`", "--allow-args"),
 
     // particles
-    fd("particles", "create", "particles.create([capacity]) -> int", "Allocate deterministic particle pool handle"),
+    fd("particles", "create", "particles.create([max_particles, seed]) -> int", "Allocate deterministic particle pool handle"),
     fd("particles", "seed", "particles.seed(pool, seed) -> unit", "Seed internal PCG32 PRNG deterministically"),
     fd("particles", "set_gravity", "particles.set_gravity(pool, gx, gy) -> unit", "Set constant pool acceleration"),
-    fd("particles", "spawn", "particles.spawn(pool, x, y, vx, vy, life, opts) -> unit", "Spawn single particle cleanly"),
-    fd("particles", "emit", "particles.emit(pool, count, cfg) -> int", "Emit burst of particles from cone/box emitter"),
+    fd("particles", "spawn", "particles.spawn(system, x, y, vx, vy, life, size, color, [fade]) -> bool", "Spawn single particle cleanly"),
+    fd("particles", "emit", "particles.emit(system, opts_dict) -> int", "Emit burst of particles from opts dict"),
     fd("particles", "update", "particles.update(pool, dt) -> unit", "Advance pool simulation by fixed/frame dt"),
-    fd("particles", "draw", "particles.draw(pool) -> unit", "Draw live particles onto active gfx surface/window"),
+    fd("particles", "draw", "particles.draw(system, [surface]) -> unit", "Draw live particles onto active gfx window or offscreen surface"),
     fd("particles", "count", "particles.count(pool) -> int", "Return live particle count"),
     fd("particles", "clear", "particles.clear(pool) -> unit", "Clear all particles in pool"),
     fd("particles", "close", "particles.close(pool) -> unit", "Release particle pool handle"),
     fd("particles", "free", "particles.free(pool) -> unit", "Alias for particles.close()"),
 
     // path
-    fd("path", "join", "path.join(a, b, ...) -> str", "Join path segments normalizing separators"),
+    fd("path", "join", "path.join(first, [...rest]) -> str", "Join path segments normalizing separators"),
     fd("path", "parent", "path.parent(p) -> str", "Return parent directory component"),
     fd("path", "name", "path.name(p) -> str", "Return trailing filename component"),
     fd("path", "stem", "path.stem(p) -> str", "Return filename without final extension"),
@@ -877,13 +886,13 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("path", "normalize", "path.normalize(p) -> str", "Lexically collapse `.` and `..` segments"),
 
     // postfx
-    fd("postfx", "bloom", "postfx.bloom(img, thresh, intensity, [radius]) -> Image", "Apply bounded separable Gaussian HDR bloom"),
+    fd("postfx", "bloom", "postfx.bloom([surface, threshold, intensity, radius]) -> unit", "Apply bounded separable Gaussian HDR bloom onto target surface"),
     fdc("postfx", "lut_load", "postfx.lut_load(cube_or_png_path) -> int", "Load `.cube` or PNG 3D color-grading LUT", "--allow-read"),
-    fd("postfx", "lut_apply", "postfx.lut_apply(img, lut, [strength]) -> Image", "Apply trilinear 3D LUT color grading"),
+    fd("postfx", "lut_apply", "postfx.lut_apply(lut, [surface, mix]) -> unit", "Apply trilinear 3D LUT color grading onto target surface"),
     fd("postfx", "lut_size", "postfx.lut_size(lut) -> int", "Return LUT grid dimension N (NxNxN)"),
-    fd("postfx", "vignette", "postfx.vignette(img, strength, [softness]) -> Image", "Apply smooth radial edge darkening"),
-    fd("postfx", "scanlines", "postfx.scanlines(img, intensity, [pitch]) -> Image", "Apply CRT scanline darkening"),
-    fdc("postfx", "snapshot", "postfx.snapshot(out_bmp_path, [img]) -> unit", "Write deterministic BMP24 screenshot inside write sandbox", "--allow-write"),
+    fd("postfx", "vignette", "postfx.vignette([surface, strength, radius]) -> unit", "Apply smooth radial edge darkening onto target surface"),
+    fd("postfx", "scanlines", "postfx.scanlines([surface, opacity, step]) -> unit", "Apply CRT scanline darkening onto target surface"),
+    fd("postfx", "snapshot", "postfx.snapshot([surface, format]) -> bytes", "Encode target surface framebuffer into BMP24 bytes"),
     fd("postfx", "close", "postfx.close(lut) -> unit", "Release LUT handle"),
     fd("postfx", "free", "postfx.free(lut) -> unit", "Alias for postfx.close()"),
 
@@ -892,35 +901,36 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("pprint", "print", "pprint.print(val) -> unit", "Pretty-print value directly to stdout"),
 
     // process
-    fdc("process", "run", "process.run(cmd, [args]) -> dict", "Run allowlisted child command bounded by timeout/memory returning `{status, stdout, stderr}`", "--allow-exec"),
+    fdc("process", "run", "process.run(cmd, [args], [opts]) -> dict", "Run allowlisted child command with optional `{stdin, env, cwd, timeout_ms}` returning `{status, stdout, stderr}`", "--allow-exec"),
 
     // procgen
     fd("procgen", "seed", "procgen.seed(seed) -> unit", "Set active 64-bit deterministic seed for procgen"),
-    fd("procgen", "hash2d", "procgen.hash2d(x, y, [seed]) -> float", "Pure fixed-point integer 2D hash in [0, 1)"),
-    fd("procgen", "noise2d", "procgen.noise2d(x, y, [seed]) -> float", "Smooth value noise in [0, 1]"),
+    fd("procgen", "hash2d", "procgen.hash2d(seed, x, y) -> int", "Deterministic fixed-point integer 2D hash (u32)"),
+    fd("procgen", "noise2d", "procgen.noise2d(seed, x, y, [scale]) -> float", "Smooth value noise in [0, 1]"),
     fd("procgen", "perlin2", "procgen.perlin2(x, y, [seed]) -> float", "Gradient Perlin noise in [-1, 1]"),
     fd("procgen", "worley2", "procgen.worley2(x, y, [seed]) -> float", "Cellular Worley F1 distance noise"),
-    fd("procgen", "fbm2d", "procgen.fbm2d(x, y, [octaves, lacunarity, gain, seed]) -> float", "Fractal Brownian Motion noise"),
+    fd("procgen", "fbm2d", "procgen.fbm2d(seed, x, y, [octaves, lacunarity, gain]) -> float", "Fractal Brownian Motion noise"),
     fd("procgen", "heightmap", "procgen.heightmap(w, h, [opts]) -> Image", "Generate deterministic heightmap image"),
-    fd("procgen", "normal_map", "procgen.normal_map(height_img, [strength]) -> Image", "Derive RGB tangent normal map from heightmap"),
-    fd("procgen", "checker", "procgen.checker(w, h, tile_px, c1, c2) -> Image", "Generate crisp test checkerboard Image"),
-    fd("procgen", "cellular", "procgen.cellular(w, h, [steps, fill, seed]) -> list", "Generate cellular automata dungeon cave grid"),
-    fd("procgen", "scatter", "procgen.scatter(w, h, r, [k, seed]) -> list", "Poisson-disc blue-noise `[x, y]` scatter points"),
+    fd("procgen", "normal_map", "procgen.normal_map(img_or_w, [strength_or_h, opts]) -> Image", "Derive RGB tangent normal map from heightmap or generate from dimensions"),
+    fd("procgen", "checker", "procgen.checker(w, h, [tile_size, color_a, color_b]) -> Image", "Generate crisp test checkerboard Image"),
+    fd("procgen", "cellular", "procgen.cellular(w, h, [seed, fill_percent, steps]) -> list", "Generate cellular automata dungeon cave grid"),
+    fd("procgen", "scatter", "procgen.scatter(w, h, count, min_dist, [seed]) -> list", "Poisson-disc blue-noise `[x, y]` scatter points"),
 
     // random
     fd("random", "seed", "random.seed(n) -> unit", "Seed deterministic xorshift64* PRNG"),
-    fd("random", "int", "random.int(lo, hi) -> int", "Uniform integer in [lo, hi]"),
+    fd("random", "int", "random.int(min_or_max, [max]) -> int", "Uniform integer in `[0, max]` or `[min, max]`"),
     fd("random", "float", "random.float() -> float", "Uniform float in [0.0, 1.0)"),
-    fd("random", "bool", "random.bool([p]) -> bool", "Bernoulli trial with optional probability p"),
+    fd("random", "bool", "random.bool() -> bool", "Uniform fair coin-flip boolean"),
     fd("random", "choice", "random.choice(list) -> any", "Pick uniform element from non-empty list"),
     fd("random", "shuffle", "random.shuffle(list) -> list", "Fisher-Yates shuffled copy"),
-    fd("random", "crypto_int", "random.crypto_int(lo, hi) -> int", "CSPRNG integer in [lo, hi]"),
+    fd("random", "crypto_int", "random.crypto_int(min_or_max, [max]) -> int", "CSPRNG integer in `[0, max]` or `[min, max]`"),
     fd("random", "crypto_bytes", "random.crypto_bytes(n) -> bytes", "OS CSPRNG random byte buffer"),
 
     // regex
     fd("regex", "is_match", "regex.is_match(pattern, text) -> bool", "Step-bounded regex match (anti-ReDoS)"),
     fd("regex", "find", "regex.find(pattern, text) -> str | unit", "Find first substring match"),
     fd("regex", "find_all", "regex.find_all(pattern, text) -> list", "Find all non-overlapping matches"),
+    fd("regex", "captures", "regex.captures(pattern, text) -> list | unit", "Return `[full, g1, g2, ...]` capture groups for first match, or `unit`"),
     fd("regex", "replace", "regex.replace(pattern, text, rep) -> str", "Replace matches cleanly"),
 
     // scene
@@ -928,7 +938,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("scene", "info", "scene.info(scene) -> dict", "Return scene component summary"),
     fd("scene", "stats", "scene.stats(scene) -> dict", "Return entity, mesh, light & pixel stats"),
     fd("scene", "entities", "scene.entities(scene) -> list", "Return scene entity placements snapped cleanly to terrain/tiles"),
-    fd("scene", "draw", "scene.draw(scene, target_or_opts) -> Image", "Render scene deterministically into offscreen Image / depth target"),
+    fd("scene", "draw", "scene.draw(scene, [surface, camera_opts]) -> unit", "Render scene deterministically onto active framebuffer or offscreen surface"),
     fd("scene", "close", "scene.close(scene) -> unit", "Release Scene handle"),
     fd("scene", "free", "scene.free(scene) -> unit", "Alias for scene.close()"),
 
@@ -972,7 +982,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     // sys
     fdc("sys", "args", "sys.args() -> list", "Return script CLI arguments after `--`", "--allow-args"),
     fdc("sys", "env", "sys.env(name) -> str | unit", "Read environment variable", "--allow-env"),
-    fd("sys", "exit", "sys.exit(code) -> never", "Terminate script cleanly with exit status"),
+    fd("sys", "exit", "sys.exit([code]) -> never", "Terminate CLI script cleanly with exit status (defaults to 0)"),
     fd("sys", "os", "sys.os() -> str", "Host OS identifier (`windows`, `linux`, `macos`)"),
     fd("sys", "arch", "sys.arch() -> str", "Host CPU architecture (`x86_64`, `aarch64`)"),
     fd("sys", "sleep", "sys.sleep(ms) -> unit", "Bounded sleep (virtual time under --deterministic)"),
@@ -980,7 +990,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("sys", "backends", "sys.backends() -> dict", "Probe available HAL backends (gfx, audio, http, clipboard)"),
 
     // task
-    fd("task", "spawn", "task.spawn(fn, ...args) -> TaskHandle", "Spawn cooperative green coroutine"),
+    fd("task", "spawn", "task.spawn(fn, [...args]) -> TaskHandle", "Spawn cooperative green coroutine"),
     fd("task", "yield_now", "task.yield_now() -> unit", "Yield execution to green scheduler"),
     fd("task", "sleep", "task.sleep(ms) -> unit", "Suspend current task deterministically/bounded"),
     fd("task", "join", "task.join(handle) -> any", "Await task completion returning result"),
@@ -995,21 +1005,22 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("term", "cyan", "term.cyan(s) -> str", "Wrap string in ANSI cyan foreground escape"),
     fd("term", "bold", "term.bold(s) -> str", "Wrap string in ANSI bold style"),
     fd("term", "clear", "term.clear() -> unit", "Clear terminal screen via ANSI escape"),
+    fd("term", "is_tty", "term.is_tty() -> bool", "Return true if stdout is attached to an interactive terminal"),
 
     // terrain
     fdc("terrain", "load", "terrain.load(path, [opts]) -> int", "Load heightmap (.r16 raw or PNG/grayscale) into Terrain handle", "--allow-read"),
-    fd("terrain", "from_image", "terrain.from_image(img, [opts]) -> int", "Create Terrain handle from decoded Image"),
+    fd("terrain", "from_image", "terrain.from_image(img, [cell_size, height_scale]) -> int", "Create Terrain handle from decoded Image"),
     fd("terrain", "info", "terrain.info(terr) -> dict", "Return width, height & min/max elevation"),
-    fd("terrain", "height", "terrain.height(terr, ix, iz) -> float", "Sample exact grid vertex height"),
+    fd("terrain", "height", "terrain.height(terr, wx, wz) -> float", "Sample height at world XZ coordinates"),
     fd("terrain", "height_at", "terrain.height_at(terr, x, z) -> float", "Bilinear interpolated height in world XZ coordinates"),
-    fd("terrain", "normal", "terrain.normal(terr, ix, iz) -> Vec3", "Compute surface normal at grid vertex"),
+    fd("terrain", "normal", "terrain.normal(terr, wx, wz) -> Vec3", "Compute surface normal at world XZ coordinates"),
     fd("terrain", "normal_at", "terrain.normal_at(terr, x, z) -> Vec3", "Interpolated surface normal at XZ coordinate"),
-    fd("terrain", "slope", "terrain.slope(terr, x, z) -> float", "Return slope angle/steepness `[0..1]` at XZ"),
+    fd("terrain", "slope", "terrain.slope(terr, x, z) -> float", "Return slope angle/steepness at XZ"),
     fd("terrain", "to_solid", "terrain.to_solid(terr, max_slope) -> list", "Convert steep terrain regions to collision grid"),
-    fd("terrain", "to_mesh", "terrain.to_mesh(terr, [step]) -> MeshHandle", "Generate indexed 3D triangle mesh from heightmap"),
+    fd("terrain", "to_mesh", "terrain.to_mesh(terr, [step, splatmap]) -> MeshHandle", "Generate indexed 3D triangle mesh from heightmap"),
     fdc("terrain", "splat_from_image", "terrain.splat_from_image(img) -> int", "Create RGBA splatmap handle from Image", "--allow-read"),
-    fd("terrain", "splat_weights", "terrain.splat_weights(splat, x, z) -> dict", "Sample normalized RGBA blend weights"),
-    fd("terrain", "mode7_draw", "terrain.mode7_draw(terr, img, target, cam_opts) -> Image", "Render SNES Mode-7 perspective ground plane"),
+    fd("terrain", "splat_weights", "terrain.splat_weights(splat, u, v) -> dict", "Sample normalized RGBA blend weights in UV `[0..1]`"),
+    fd("terrain", "mode7_draw", "terrain.mode7_draw(terr, [surface, opts_dict]) -> unit", "Render SNES Mode-7 perspective ground plane onto surface"),
     fd("terrain", "close", "terrain.close(terr) -> unit", "Release Terrain or splatmap handle"),
     fd("terrain", "free", "terrain.free(terr) -> unit", "Alias for terrain.close()"),
 
@@ -1025,11 +1036,11 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("tiled", "info", "tiled.info(map) -> dict", "Return map dimensions, tile size & orientation"),
     fd("tiled", "stats", "tiled.stats(map) -> dict", "Return layer, tileset & non-empty tile counts"),
     fd("tiled", "layers", "tiled.layers(map) -> list", "List layer metadata dicts"),
-    fd("tiled", "tile_at", "tiled.tile_at(map, layer, tx, ty) -> int", "Read decoded GID at tile cell `(tx, ty)`"),
-    fd("tiled", "solid_grid", "tiled.solid_grid(map, [layer]) -> dict", "Extract collision boolean grid from solid/collision layer"),
+    fd("tiled", "tile_at", "tiled.tile_at(map, layer, tx, ty) -> dict | unit", "Read decoded GID info dict at tile cell `(tx, ty)`"),
+    fd("tiled", "solid_grid", "tiled.solid_grid(map, [layer]) -> SolidGrid", "Extract collision boolean grid from solid/collision layer"),
     fd("tiled", "is_solid", "tiled.is_solid(grid_or_map, tx, ty) -> bool", "Test tile solidity"),
-    fd("tiled", "place_on_terrain", "tiled.place_on_terrain(map, terr) -> list", "Project map object markers onto terrain elevation"),
-    fd("tiled", "draw", "tiled.draw(map, tileset_img, [cam_x, cam_y]) -> Image", "Software-render visible orthogonal Tiled layers"),
+    fd("tiled", "place_on_terrain", "tiled.place_on_terrain(map, terr, [bias]) -> float", "Align map origin vertically onto terrain center elevation"),
+    fd("tiled", "draw", "tiled.draw(map, [surface, cam_x, cam_y]) -> unit", "Software-render visible orthogonal Tiled layers onto surface"),
     fd("tiled", "close", "tiled.close(map) -> unit", "Release Tiled map or grid handle"),
     fd("tiled", "free", "tiled.free(map) -> unit", "Alias for tiled.close()"),
 
@@ -1041,26 +1052,26 @@ pub const FN_DOCS: &[FnDoc] = &[
 
     // toml
     fd("toml", "parse", "toml.parse(text) -> dict", "Parse TOML document enforcing table/array depth bounds"),
-    fd("toml", "stringify", "toml.stringify(dict) -> str", "Serialize dict hierarchy cleanly into TOML text"),
+    fd("toml", "stringify", "toml.stringify(dict_or_struct) -> str", "Serialize dict or struct hierarchy cleanly into TOML text"),
 
     // ui
-    fd("ui", "rgb", "ui.rgb(r, g, b, [a]) -> dict", "Construct RGBA color descriptor"),
-    fd("ui", "hex", "ui.hex(hex_str) -> dict", "Parse `#RRGGBB` / `#RRGGBBAA` color"),
-    fd("ui", "color", "ui.color(name_or_hex) -> dict", "Resolve named palette color or hex"),
+    fd("ui", "rgb", "ui.rgb(r, g, b) -> int", "Construct packed 24-bit RGB integer color"),
+    fd("ui", "hex", "ui.hex(hex_str) -> int", "Parse `#RRGGBB` color string into packed RGB int"),
+    fd("ui", "color", "ui.color(name_or_hex) -> int", "Resolve named palette color or hex string into packed RGB int"),
     fd("ui", "theme", "ui.theme([overrides]) -> dict", "Build UI theme palette dict"),
     fd("ui", "column", "ui.column(children, [opts]) -> dict", "Vertical flex layout node"),
     fd("ui", "row", "ui.row(children, [opts]) -> dict", "Horizontal flex layout node"),
     fd("ui", "label", "ui.label(text, [opts]) -> dict", "Text label node"),
-    fd("ui", "button", "ui.button(id, text, [opts]) -> dict", "Interactive clickable button widget"),
-    fd("ui", "text_input", "ui.text_input(id, value, [opts]) -> dict", "Single-line editable text box widget"),
-    fd("ui", "checkbox", "ui.checkbox(id, checked, [label]) -> dict", "Toggle checkbox widget"),
-    fd("ui", "slider", "ui.slider(id, val, min, max, [opts]) -> dict", "Horizontal value slider widget"),
-    fd("ui", "select", "ui.select(id, options, selected, [opts]) -> dict", "Dropdown selection widget"),
+    fd("ui", "button", "ui.button(text, [opts]) -> dict", "Interactive clickable button widget"),
+    fd("ui", "text_input", "ui.text_input(value, [opts]) -> dict", "Single-line editable text box widget"),
+    fd("ui", "checkbox", "ui.checkbox(label, checked, [opts]) -> dict", "Toggle checkbox widget"),
+    fd("ui", "slider", "ui.slider(val, min, max, [opts]) -> dict", "Horizontal value slider widget"),
+    fd("ui", "select", "ui.select(options, selected, [opts]) -> dict", "Dropdown selection widget"),
     fd("ui", "spacer", "ui.spacer([size]) -> dict", "Flexible or fixed layout spacer"),
-    fd("ui", "rect", "ui.rect(w, h, color, [opts]) -> dict", "Solid styled box node"),
-    fd("ui", "image", "ui.image(img, [w, h]) -> dict", "Embedded Image display node"),
-    fd("ui", "nine_slice", "ui.nine_slice(img, l, r, t, b, w, h) -> dict", "Stretchable 9-slice UI frame"),
-    fd("ui", "icon_button", "ui.icon_button(id, img, [label, opts]) -> dict", "Icon + label interactive button"),
+    fd("ui", "rect", "ui.rect([opts]) -> dict", "Solid styled box node"),
+    fd("ui", "image", "ui.image(handle, [opts]) -> dict", "Embedded Image/Texture/Surface display node"),
+    fd("ui", "nine_slice", "ui.nine_slice(handle, left, top, right, bottom, [opts]) -> dict", "Stretchable 9-slice UI frame"),
+    fd("ui", "icon_button", "ui.icon_button(handle, text, [opts]) -> dict", "Icon + label interactive button"),
     fd("ui", "window", "ui.window(title, w, h, [opts]) -> unit", "Open 2D UI window (Win32 / headless)"),
     fd("ui", "is_open", "ui.is_open() -> bool", "Poll UI window lifetime"),
     fd("ui", "close", "ui.close() -> unit", "Close active UI window"),
@@ -1068,15 +1079,15 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("ui", "height", "ui.height() -> int", "Return UI viewport logical height"),
     fd("ui", "dpi_scale", "ui.dpi_scale() -> float", "Query active DPI scale factor"),
     fd("ui", "set_theme", "ui.set_theme(theme) -> unit", "Apply UI theme overrides"),
-    fd("ui", "render", "ui.render(root_node) -> list", "Layout and draw widget tree returning frame events"),
+    fd("ui", "render", "ui.render(root_node) -> unit", "Layout, draw widget tree and dispatch queued UI callbacks"),
     fd("ui", "events", "ui.events() -> list", "Drain pending UI widget interaction events"),
-    fd("ui", "layout", "ui.layout(root_node, [w, h]) -> dict", "Compute widget layout rectangles cleanly without drawing"),
-    fd("ui", "state", "ui.state(id, [default]) -> any", "Read persistent widget state by ID"),
+    fd("ui", "layout", "ui.layout(root_node, w, h, [theme]) -> dict", "Compute widget layout rectangles without drawing"),
+    fd("ui", "state", "ui.state(id) -> any", "Read persistent widget state by ID"),
     fd("ui", "set_state", "ui.set_state(id, val) -> unit", "Set persistent widget state"),
     fd("ui", "inject_click", "ui.inject_click(x, y) -> unit", "Inject synthetic pointer click for headless UI tests"),
     fd("ui", "inject_key", "ui.inject_key(key) -> unit", "Inject synthetic keystroke for headless UI tests"),
     fd("ui", "inject_resize", "ui.inject_resize(w, h) -> unit", "Inject viewport resize for headless UI tests"),
-    fd("ui", "wait", "ui.wait([ms]) -> bool", "Present/wait frame cooperatively"),
+    fd("ui", "wait", "ui.wait(ms) -> unit", "Sleep bounded milliseconds cooperatively during UI loops"),
 
     // url
     fd("url", "parse", "url.parse(url_str) -> dict", "Parse URL scheme, host, port, path, query & fragment"),
@@ -1089,12 +1100,12 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("uuid", "v4", "uuid.v4() -> str", "Generate RFC 4122 random UUID v4 string"),
 
     // ws
-    fdc("ws", "listen", "ws.listen(host, port) -> WsListener", "Bind RFC 6455 WebSocket listener", "--allow-net"),
+    fdc("ws", "listen", "ws.listen(host_port) -> WsListener", "Bind RFC 6455 WebSocket listener on \"host:port\"", "--allow-net"),
     fdc("ws", "accept", "ws.accept(listener, [timeout_ms]) -> WsConn | unit", "Accept and upgrade client WebSocket handshake", "--allow-net"),
-    fdc("ws", "connect", "ws.connect(ws_url) -> WsConn", "Connect to `ws://` endpoint completing RFC 6455 handshake", "--allow-net"),
+    fdc("ws", "connect", "ws.connect(ws_url, [timeout_ms]) -> WsConn", "Connect to `ws://` endpoint completing RFC 6455 handshake", "--allow-net"),
     fdc("ws", "send", "ws.send(conn, text) -> unit", "Send WebSocket UTF-8 text frame", "--allow-net"),
     fdc("ws", "send_bytes", "ws.send_bytes(conn, bytes) -> unit", "Send WebSocket binary frame", "--allow-net"),
-    fdc("ws", "recv", "ws.recv(conn) -> dict | unit", "Receive next text/binary/close WebSocket frame", "--allow-net"),
+    fdc("ws", "recv", "ws.recv(conn, [timeout_ms]) -> dict | unit", "Receive next text/binary/close WebSocket frame", "--allow-net"),
     fd("ws", "local_addr", "ws.local_addr(listener_or_conn) -> str", "Return local bound address"),
     fd("ws", "close", "ws.close(conn) -> unit", "Send close frame cleanly and shut down socket"),
 
@@ -1137,6 +1148,123 @@ pub fn module_exports_docs(module: &str) -> Vec<&'static FnDoc> {
     FN_DOCS.iter().filter(|f| f.module == module).collect()
 }
 
+pub fn parse_signature_arity_bounds(sig: &str) -> Result<(usize, Option<usize>), String> {
+    let Some(open) = sig.find('(') else {
+        return Err(format!("Missing '(' in signature '{}'", sig));
+    };
+    let rest = &sig[open + 1..];
+    let mut depth_par = 1usize;
+    let mut close_rel = None;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth_par += 1,
+            ')' => {
+                depth_par -= 1;
+                if depth_par == 0 {
+                    close_rel = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close_idx) = close_rel else {
+        return Err(format!("Unbalanced parens in signature '{}'", sig));
+    };
+    let after = rest[close_idx + 1..].trim();
+    if !after.starts_with("->") {
+        return Err(format!("Missing '-> ReturnType' in signature '{}'", sig));
+    }
+    let inside = rest[..close_idx].trim();
+    if inside.is_empty() {
+        return Ok((0, Some(0)));
+    }
+    let mut depth_br = 0usize;
+    let mut depth_p = 0usize;
+    let mut tokens: Vec<(bool, String)> = Vec::new();
+    let mut cur = String::new();
+    for ch in inside.chars() {
+        match ch {
+            '[' if depth_p == 0 => {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    tokens.push((depth_br > 0, t.to_string()));
+                }
+                cur.clear();
+                depth_br += 1;
+            }
+            ']' if depth_p == 0 => {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    tokens.push((true, t.to_string()));
+                }
+                cur.clear();
+                if depth_br == 0 {
+                    return Err(format!("Unmatched ']' in signature '{}'", sig));
+                }
+                depth_br -= 1;
+            }
+            ',' if depth_p == 0 => {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    tokens.push((depth_br > 0, t.to_string()));
+                }
+                cur.clear();
+            }
+            '(' => {
+                depth_p += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                if depth_p == 0 {
+                    return Err(format!("Unmatched ')' inside params of '{}'", sig));
+                }
+                depth_p -= 1;
+                cur.push(ch);
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if depth_br != 0 || depth_p != 0 {
+        return Err(format!("Unclosed bracket/paren in signature '{}'", sig));
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        tokens.push((depth_br > 0, tail.to_string()));
+    }
+    let mut min_args = 0usize;
+    let mut max_opt: Option<usize> = Some(0);
+    let mut seen_opt = false;
+    for (is_opt, tok) in tokens {
+        if tok.contains("...") {
+            if !is_opt {
+                min_args += 1;
+            }
+            max_opt = None;
+            continue;
+        }
+        let opt_flag = is_opt || tok.contains('=');
+        if opt_flag {
+            seen_opt = true;
+            if let Some(ref mut m) = max_opt {
+                *m += 1;
+            }
+        } else {
+            if seen_opt {
+                return Err(format!(
+                    "Required parameter '{}' follows optional parameter in '{}'",
+                    tok, sig
+                ));
+            }
+            min_args += 1;
+            if let Some(ref mut m) = max_opt {
+                *m += 1;
+            }
+        }
+    }
+    Ok((min_args, max_opt))
+}
+
 pub fn check_registry_integrity() -> Result<(), String> {
     let reg_names: BTreeSet<&str> = REGISTRY.iter().map(|m| m.name).collect();
     if reg_names.len() != REGISTRY.len() {
@@ -1153,6 +1281,7 @@ pub fn check_registry_integrity() -> Result<(), String> {
     }
 
     let mut documented_pairs: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut doc_map: BTreeMap<(&str, &str), &FnDoc> = BTreeMap::new();
     for f in FN_DOCS {
         if !documented_pairs.entry(f.module).or_default().insert(f.name) {
             return Err(format!("Duplicate FN_DOCS entry {}.{}", f.module, f.name));
@@ -1160,15 +1289,40 @@ pub fn check_registry_integrity() -> Result<(), String> {
         if f.signature.is_empty() || f.summary.is_empty() {
             return Err(format!("Empty doc fields on {}.{}", f.module, f.name));
         }
+        let expected_prefix = format!("{}.{}", f.module, f.name);
+        if !f.signature.starts_with(&expected_prefix) {
+            return Err(format!(
+                "FN_DOCS signature '{}' must start with '{}'",
+                f.signature, expected_prefix
+            ));
+        }
+        let suffix = &f.signature[expected_prefix.len()..];
+        if suffix.starts_with('(') {
+            parse_signature_arity_bounds(f.signature)?;
+        } else if !suffix.starts_with(": ") {
+            return Err(format!(
+                "FN_DOCS signature '{}' must be either '{}(...) -> Ret' or '{}: type'",
+                f.signature, expected_prefix, expected_prefix
+            ));
+        }
+        doc_map.insert((f.module, f.name), f);
+    }
+
+    for &(gname, gsig, gsum) in GLOBAL_BUILTINS {
+        if !gsig.starts_with(&format!("{}(", gname)) || gsum.is_empty() {
+            return Err(format!("Invalid GLOBAL_BUILTINS doc entry for '{}'", gname));
+        }
+        parse_signature_arity_bounds(gsig)?;
     }
 
     for &mod_name in BUILTIN_MODULE_NAMES {
         let val = get_builtin_module(mod_name)
             .ok_or_else(|| format!("get_builtin_module('{}') returned None", mod_name))?;
-        let crate::value::Value::Module(m) = val else {
+        let crate::value::Value::Module(ref m) = val else {
             return Err(format!("get_builtin_module('{}') is not a Module", mod_name));
         };
-        let actual: BTreeSet<String> = m.exports.borrow().keys().cloned().collect();
+        let exports = m.exports.borrow();
+        let actual: BTreeSet<String> = exports.keys().cloned().collect();
         let doc_set = documented_pairs
             .remove(mod_name)
             .unwrap_or_default();
@@ -1187,6 +1341,19 @@ pub fn check_registry_integrity() -> Result<(), String> {
                 "FN_DOCS drift on module '{}': missing={:?}, extra={:?}",
                 mod_name, missing, extra
             ));
+        }
+        for (exp_name, exp_val) in exports.iter() {
+            let doc = doc_map
+                .get(&(mod_name, exp_name.as_str()))
+                .ok_or_else(|| format!("Missing doc for {}.{}", mod_name, exp_name))?;
+            let doc_is_fn = doc.signature.contains('(');
+            let rt_is_fn = matches!(exp_val, crate::value::Value::NativeFn(_));
+            if doc_is_fn != rt_is_fn {
+                return Err(format!(
+                    "FN_DOCS callable/const mismatch for {}.{}: doc_is_fn={}, rt_is_fn={} ('{}')",
+                    mod_name, exp_name, doc_is_fn, rt_is_fn, doc.signature
+                ));
+            }
         }
     }
 

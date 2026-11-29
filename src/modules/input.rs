@@ -181,8 +181,8 @@ mod platform {
         fn GetCursorPos(lp_point: *mut Point) -> i32;
     }
 
-    pub fn async_key_down(vk: i32) -> bool {
-        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+    pub fn async_key_down(vk: i32) -> Result<bool, String> {
+        Ok(unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 })
     }
 
     pub fn cursor_pos() -> Result<(i32, i32), String> {
@@ -197,12 +197,12 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    pub fn async_key_down(_vk: i32) -> bool {
-        false
+    pub fn async_key_down(_vk: i32) -> Result<bool, String> {
+        Err("E_BACKEND_UNAVAILABLE: global input polling requires Windows".to_string())
     }
 
     pub fn cursor_pos() -> Result<(i32, i32), String> {
-        Err("Global cursor position is only supported on Windows".to_string())
+        Err("E_BACKEND_UNAVAILABLE: global cursor position requires Windows".to_string())
     }
 }
 
@@ -212,7 +212,7 @@ fn mod_key_down(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("input.key_down() expects 1 argument (key)".to_string());
     }
     let vk = parse_key_spec(&args[0])?;
-    Ok(Value::Bool(platform::async_key_down(vk)))
+    Ok(Value::Bool(platform::async_key_down(vk)?))
 }
 
 fn mod_key_pressed(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -221,7 +221,7 @@ fn mod_key_pressed(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("input.key_pressed() expects 1 argument (key)".to_string());
     }
     let vk = parse_key_spec(&args[0])?;
-    let is_down = platform::async_key_down(vk);
+    let is_down = platform::async_key_down(vk)?;
     let triggered = PREV_KEYS.with(|prev| {
         let mut set = prev.borrow_mut();
         if is_down {
@@ -259,7 +259,7 @@ fn mod_hotkey(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let mut all_down = true;
     for part in parts {
         let vk = key_str_to_vk(part)?;
-        if !platform::async_key_down(vk) {
+        if !platform::async_key_down(vk)? {
             all_down = false;
         }
     }
@@ -292,7 +292,7 @@ fn mod_mouse_down(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             }
         }
     };
-    Ok(Value::Bool(platform::async_key_down(vk)))
+    Ok(Value::Bool(platform::async_key_down(vk)?))
 }
 
 fn mod_mouse_pos(vm: &mut VM, args: &[Value]) -> Result<Value, String> {

@@ -450,12 +450,15 @@ fn insert_path(
 }
 
 fn has_closing_delim_overlap(buf: &str, added_len: usize, delim: &str) -> bool {
-    let start = buf.len().saturating_sub(added_len + delim.len());
+    let start = buf.len().saturating_sub(added_len.saturating_add(delim.len()));
     let scan_from = start.max(delim.len());
     if scan_from >= buf.len() {
         return false;
     }
-    buf[scan_from..].contains(delim)
+    let needle = delim.as_bytes();
+    buf.as_bytes()[scan_from..]
+        .windows(needle.len())
+        .any(|w| w == needle)
 }
 
 pub(crate) fn parse_toml_str(vm: &mut VM, text: &str) -> Result<Value, String> {
@@ -595,6 +598,7 @@ fn write_toml_scalar(
     depth: usize,
     last_charged: &mut usize,
     steps: &mut usize,
+    seen: &mut std::collections::HashSet<usize>,
 ) -> Result<(), String> {
     if depth > MAX_TOML_DEPTH {
         return Err("toml.stringify(): nesting depth limit exceeded".to_string());
@@ -615,17 +619,31 @@ fn write_toml_scalar(
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Str(s) => out.push_str(&format!("{:?}", s)),
         Value::List(l) => {
+            let ptr = Rc::as_ptr(l) as usize;
+            if !seen.insert(ptr) {
+                return Err("toml.stringify(): cyclic list reference".to_string());
+            }
             let items = l.borrow();
             out.push('[');
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
                     out.push_str(", ");
                 }
-                write_toml_scalar(vm, item, out, depth + 1, last_charged, steps)?;
+                if let Err(e) =
+                    write_toml_scalar(vm, item, out, depth + 1, last_charged, steps, seen)
+                {
+                    seen.remove(&ptr);
+                    return Err(e);
+                }
             }
             out.push(']');
+            seen.remove(&ptr);
         }
         Value::Dict(d) => {
+            let ptr = Rc::as_ptr(d) as usize;
+            if !seen.insert(ptr) {
+                return Err("toml.stringify(): cyclic dict reference".to_string());
+            }
             let map = d.borrow();
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
@@ -636,9 +654,38 @@ fn write_toml_scalar(
                 }
                 out.push_str(&format_toml_key(k));
                 out.push_str(" = ");
-                write_toml_scalar(vm, &map[*k], out, depth + 1, last_charged, steps)?;
+                if let Err(e) =
+                    write_toml_scalar(vm, &map[*k], out, depth + 1, last_charged, steps, seen)
+                {
+                    seen.remove(&ptr);
+                    return Err(e);
+                }
             }
             out.push_str(" }");
+            seen.remove(&ptr);
+        }
+        Value::StructInstance(inst) => {
+            let ptr = Rc::as_ptr(inst) as usize;
+            if !seen.insert(ptr) {
+                return Err("toml.stringify(): cyclic struct reference".to_string());
+            }
+            let vals = inst.fields.borrow();
+            out.push_str("{ ");
+            for (idx, (k, v)) in inst.def.field_names.iter().zip(vals.iter()).enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format_toml_key(k));
+                out.push_str(" = ");
+                if let Err(e) =
+                    write_toml_scalar(vm, v, out, depth + 1, last_charged, steps, seen)
+                {
+                    seen.remove(&ptr);
+                    return Err(e);
+                }
+            }
+            out.push_str(" }");
+            seen.remove(&ptr);
         }
         other => {
             return Err(format!(
@@ -658,6 +705,7 @@ fn write_toml_section(
     depth: usize,
     last_charged: &mut usize,
     steps: &mut usize,
+    seen: &mut std::collections::HashSet<usize>,
 ) -> Result<(), String> {
     if depth > MAX_TOML_DEPTH {
         return Err("toml.stringify(): nesting depth limit exceeded".to_string());
@@ -673,13 +721,17 @@ fn write_toml_section(
             v => {
                 out.push_str(&format_toml_key(k));
                 out.push_str(" = ");
-                write_toml_scalar(vm, v, out, depth + 1, last_charged, steps)?;
+                write_toml_scalar(vm, v, out, depth + 1, last_charged, steps, seen)?;
                 out.push('\n');
             }
         }
     }
 
     for (name, sub) in subtables {
+        let ptr = Rc::as_ptr(&sub) as usize;
+        if !seen.insert(ptr) {
+            return Err("toml.stringify(): cyclic dict reference".to_string());
+        }
         if !out.is_empty() && !out.ends_with("\n\n") {
             out.push('\n');
         }
@@ -688,7 +740,7 @@ fn write_toml_section(
         out.push('[');
         out.push_str(&next_prefix.join("."));
         out.push_str("]\n");
-        write_toml_section(
+        let res = write_toml_section(
             vm,
             &next_prefix,
             &sub.borrow(),
@@ -696,33 +748,61 @@ fn write_toml_section(
             depth + 1,
             last_charged,
             steps,
-        )?;
+            seen,
+        );
+        seen.remove(&ptr);
+        res?;
     }
     Ok(())
 }
 
 fn toml_stringify(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.len() != 1 {
-        return Err("toml.stringify() expects 1 dict argument".to_string());
+        return Err("toml.stringify() expects 1 dict or struct argument".to_string());
     }
-    let Value::Dict(d) = &args[0] else {
-        return Err(format!(
-            "toml.stringify() expects a dict, got '{}'",
-            args[0].type_name()
-        ));
-    };
     let mut out = String::new();
     let mut last_charged = 0usize;
     let mut steps = 0usize;
-    write_toml_section(
-        vm,
-        &[],
-        &d.borrow(),
-        &mut out,
-        0,
-        &mut last_charged,
-        &mut steps,
-    )?;
+    let mut seen = std::collections::HashSet::new();
+    match &args[0] {
+        Value::Dict(d) => {
+            seen.insert(Rc::as_ptr(d) as usize);
+            write_toml_section(
+                vm,
+                &[],
+                &d.borrow(),
+                &mut out,
+                0,
+                &mut last_charged,
+                &mut steps,
+                &mut seen,
+            )?;
+        }
+        Value::StructInstance(inst) => {
+            seen.insert(Rc::as_ptr(inst) as usize);
+            let mut map = new_dict_map();
+            let vals = inst.fields.borrow();
+            for (k, v) in inst.def.field_names.iter().zip(vals.iter()) {
+                map.insert(k.clone(), v.clone());
+            }
+            write_toml_section(
+                vm,
+                &[],
+                &map,
+                &mut out,
+                0,
+                &mut last_charged,
+                &mut steps,
+                &mut seen,
+            )?;
+        }
+        other => {
+            return Err(format!(
+                "toml.stringify() expects a dict or struct, got '{}'",
+                other.type_name()
+            ));
+        }
+    }
     let rem = out.len().saturating_sub(last_charged);
     if rem > 0 {
         vm.charge_alloc(rem)?;

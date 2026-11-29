@@ -45,9 +45,9 @@ impl Lut3D {
                     .trim()
                     .parse()
                     .map_err(|_| format!("E_LUT_INVALID: invalid LUT_3D_SIZE at line {}", ln_no + 1))?;
-                if n != 16 && n != 32 {
+                if !matches!(n, 16 | 17 | 32 | 33 | 65) {
                     return Err(format!(
-                        "E_LUT_INVALID: LUT_3D_SIZE {} unsupported (expected 16 or 32)",
+                        "E_LUT_INVALID: LUT_3D_SIZE {} unsupported (expected 16, 17, 32, 33, or 65)",
                         n
                     ));
                 }
@@ -218,10 +218,10 @@ pub fn apply_bloom(
     if bw <= 0 || bh <= 0 || intensity <= 0.0 {
         return Ok(());
     }
-    let x0 = clip.x0.max(0) as usize;
-    let y0 = clip.y0.max(0) as usize;
-    let x1 = clip.x1.min(bw) as usize;
-    let y1 = clip.y1.min(bh) as usize;
+    let x0 = clip.x0.clamp(0, bw) as usize;
+    let y0 = clip.y0.clamp(0, bh) as usize;
+    let x1 = clip.x1.clamp(0, bw) as usize;
+    let y1 = clip.y1.clamp(0, bh) as usize;
     if x0 >= x1 || y0 >= y1 {
         return Ok(());
     }

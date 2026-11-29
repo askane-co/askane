@@ -20,13 +20,14 @@ Release roadmap for Askane, separated into completed milestones, immediate fixes
 | `0.18.0` | **Done** | Diagnostics (`E...`/`W...`, `--explain`, `--diagnostic-format=json`, `did you mean`, recovery, lints), semantics/helpers, `gfx` alpha/`key_pressed`, CLI `info`/`doctor`/`modules`/`clean` |
 | `0.19.0` | **Done** | Bytecode cache (`.askc` / `--no-cache`), streaming & directory `fs` (`read_lines`/`open_lines`/`write_stream`/`walk`/`copy_dir`/`temp_file`), `fmt --diff`/`--stdin` + `[fmt] indent`, `test --filter`, `gfx` sprite sheets, `mouse_pressed`, normalized `delta` & cross-platform `headless` |
 | `0.20.0` | **Done** | Expanded media & world engine (`media::image` PNG/BMP/TGA/QOI/GIF/baseline JPEG, multi-channel `audio` `Mixer`/`Voice`/`Music`/`Bus` + `WAV`/`PCM`/`ADPCM`/`render_offline`, software `Surface` + DepthBuffer + fonts, Tiled maps, `.r16` terrain, `.obj`/`.mtl`/`.gltf`/`.glb` meshes, lighting/postfx, `TypedBuffer`, VM speedup `65-75+`, cross-platform HAL, `askane bundle`, `askane lsp`) |
+| `0.20.1` | **Done** | Red-team security hardening (`SEC-01..SEC-36`: NTFS junction/symlink escape prevention, closure/hook isolation, `.askc`/bundle tamper checks, opaque handles, SSRF & TLS IP/SNI validation), zero-panic parser/media bounds & unsafe fixes, HAL parity, `731`-symbol `registry.rs`/doc parity & arity verification, Stage 3 scripting DX (`UTF-8 BOM`, `eprint`/`eprintln`, `-- <args>`, `sys.exit`, `http.request`, `regex.captures`) |
 | `0.21.0 - 0.22.0` | **Exploratory** | Software triangle rasterizer, fuzzed TTF fonts, opt-in compressed audio (`FLAC`/`MP3`/`OGG`), fuzzing corpus, AppContainer/DNS hardening, dedicated `0.22` `gfx3d` 3D module (camera, PBR, IBL, lighting, skinning) over frozen `0.20` contracts & baseline JIT exploration |
 
 ---
 
 ## Zero-Crate Philosophy and Trade-offs
 
-Askane targets a compact single-binary runtime (~4 MB on Windows) without pulling dozens of third-party crates into `Cargo.lock`. In practice, this follows two rules:
+Askane targets a compact single-binary runtime (~7.5 MiB on Windows in `0.20.1`) without pulling dozens of third-party crates into `Cargo.lock`. In practice, this follows two rules:
 
 1. **Simple parsers and core algorithms are written in-house.** The lexer, parser, compiler, bytecode VM, JSON, CSV, INI, URL, BMP decoder, CRC32/SHA-256, and a bounded linear-time `regex` subset live in the codebase with strict input-size limits.
 2. **OS cryptography, process isolation, and UI are delegated to the platform.** CSPRNG (`BCryptGenRandom`), dialogs/windows, audio (`winmm.dll`), clipboard, and Job Objects use native Windows system libraries instead of reimplementing OS primitives from scratch. Where cross-platform portability or complex standards are needed (TLS/HTTPS, compression, embedded DB engines), the trade-off between system APIs, a minimal audited crate, or a bounded built-in subset is evaluated per feature.
@@ -45,7 +46,7 @@ Askane targets a compact single-binary runtime (~4 MB on Windows) without pullin
 ### `0.13.0` - Tooling, Safety Hardening, and Sequences [Done]
 - **Syntax and sequences:** destructuring (`let [a, b] = ...`, `let #{ name, hp } = ...`), `enumerate`, `zip`, `take`, `skip`, `any`, `all`, and `find`.
 - **CLI and GUI:** `askane -e`, `askane permissions`, `askane check <dir>`, `:gui` from REPL, Windows Job Object for `Stop`, and editor shortcuts (`F5`, `Ctrl+S`, `Ctrl+O`, `Ctrl+A`).
-- **VM hardening:** pre-execution bytecode verifier (`verify_proto`), wall-clock `--timeout`, secret redaction in `log`, and opaque `mem` handles with PID checks and automatic close on drop.
+- **VM hardening:** pre-execution bytecode verifier (`verify_proto`), wall-clock `--timeout`, secret redaction in `log`, and validated `mem` handles with PID checks and automatic close on drop (hardened to non-spoofable opaque handles in `0.20.1`).
 - **Stdlib:** `hash` (`sha256`, `crc32`, `fnv1a`), `ini`, `datetime`, and `clipboard` (`--allow-clipboard`).
 
 ### `0.14.0 - 0.14.1` - Expressive Syntax, Assets, and CLI [Done]
@@ -94,7 +95,7 @@ This release focuses on strengthening the existing foundation before adding heav
 ### `0.17.0 - 0.17.1` - Storage, Crypto, Networking, Concurrency & Studio v2 [Done]
 - **Crypto, storage & realtime networking:** `crypto` (`hmac_sha256`, `constant_time_eq`, `random_key`, ChaCha20-Poly1305 `seal`/`open`), append-only CRC32 `kv` store with `compact()`, sandboxed TCP/UDP `net`, and RFC 6455 WebSocket `ws` (including Close handshake frames).
 - **Concurrency, reactivity & testing:** cooperative `task` (`spawn`, `yield_now`, `sleep`, `join`, `select`, `timeout`) and bounded `channel`, reactive `signal` + `on change`, `spec "..." { ... }` test blocks, `--deterministic` simulation, `assert_snapshot`, and `TailCall` / upvalue / `try` fixes across scheduler switches.
-- **Askane Studio v2 & setup UI:** dark Win32 IDE with project explorer, tabs, line numbers, find/replace (`Ctrl+F`/`Ctrl+H`), permission toggles, Setup UI dialog, interactive stdin, Job Object isolation, and REPL `:modules` (49 built-in modules).
+- **Askane Studio v2 & setup UI:** dark Win32 IDE with project explorer, tabs, line numbers, find/replace (`Ctrl+F`/`Ctrl+H`), permission toggles, Setup UI dialog, interactive stdin, Job Object isolation, and REPL `:modules` (49 built-in modules at `0.17.1`; expanded to 63 by `0.20.0`).
 
 ### `0.18.0` - Diagnostics, Semantics & Developer Experience [Done]
 - **Diagnostics, recovery & lints (`diag.rs`, `ast.rs`, `parser.rs`, `compiler.rs`, `vm.rs`):** structured codes (`E0101`..`E0405`, `W0101`, `W0102`), Levenshtein `did you mean` hints, exact imported file/line + `(imported from '...')` chains, accurate instruction IP / stack traces (`execute_fast_inner`), ANSI/NO_COLOR output, `--explain`, unified JSON for `askane check --diagnostic-format=json` (files, directories, read errors), multi-error parse recovery without depth leaks, unused-local (`W0101`) with identifier spans, and duplicate-`match` (`W0102`, including floats & ranges) warnings.
@@ -135,10 +136,22 @@ Designed around a clean `Core` + `Extension` architecture (zero external Rust cr
   - Tiled tilemaps (`.tmj`, `.tmx`, `.tsj`, `.tsx` orthogonal with `SolidGrid` collision), `terrain` heightmaps (`.r16`, 8/16-bit PNG, `height_at`, `normal_at`, Mode-7 projection), and `mesh` loaders for `.obj` + `.mtl` (PBR conversion in Core) and `.gltf` / `.glb` (Extension) producing shared `MeshData` + frozen PBR `Material`;
   - `lighting` (half-res `RGBA16` light buffer, 16x16 tile culling, tile-DDA `cast_shadows`), `postfx` (bloom, LUT, vignette), `particles`, `procgen`, `nav`, and `scene.assemble` / `scene.draw` (depth-sorted billboards in `0.20`).
 - **Stage 6 - Cross-platform HAL, `askane bundle` & compile-time asset audit:**
-  - isolated `src/platform/dl.rs` loader (`LoadLibraryW` / `dlopen`), Linux raw X11 over `UnixStream` + `libssl.so.3` TLS IP pinning, and 4-job CI (`windows-latest`, `ubuntu-latest bare`, `ubuntu-backends`, `macos-latest`);
-  - single-binary `askane bundle` (`ASKANE-PAK` format with EOF SHA-256 trailer, in-RAM verification, and hermetic mode) plus compile-time literal asset-path checks in `askane check` / `askane permissions` (`E0501..E0506`, `W0501..W0505`).
+  - isolated `src/platform/dl.rs` loader (`LoadLibraryW` / `dlopen`), Linux raw X11 over `UnixStream` + `libssl.so.3` TLS SNI/IP & redirect validation, and 4-job CI (`windows-latest`, `ubuntu-latest bare`, `ubuntu-backends`, `macos-latest`);
+  - single-binary `askane bundle` (`ASKANE-PAK` format with EOF SHA-256 trailer, in-RAM verification, and hermetic mode) plus compile-time literal asset-path checks in `askane check` / `askane permissions` (`E0501..E0506`, `E0565`, `W0501..W0502`).
 - **Stage 7 - Documentation sync, game starter & `askane lsp`:**
   - centralized `REGISTRY` + per-module `FN_DOCS` with CI-enforced `docs_sync`, `askane init --template game` (<4 KiB const starter assets), `askane doctor` / `sys.backends()`, and `askane lsp` over stdio JSON-RPC (UTF-16 positions, diagnostics, completion, hover); dedicated `embed` syntax deferred past `0.20.0`.
+
+### `0.20.1` - Red-Team Security, Panics/OOM, HAL Parity, Registry Sync & DX Hardening `[Done]`
+
+- **Sandbox & VM security (`SEC-01..SEC-36`):**
+  - Canonical path and NTFS junction/symlink escape prevention in `fs.copy_dir`/`fs.remove_dir`, `__askcache__/*.askc` tamper protection and strict `BundleMode::Hermetic` isolation, closure policy capture and hook isolation inside `sandbox(...) { ... }`, non-empty `--allow-net=`/`--allow-exec=` validation, Windows CWD binary hijacking prevention, and strict SSRF private/loopback IP blocking (plus DNS/TLS redirect validation) across `net`, `http`, `ws`, and `linux_tls`.
+  - Opaque `handle.__id` validation closing handle spoofing across `mem`, `fs`, `net`, `ws`, `kv`, `audio`, `gfx`, and `ui`, bytecode constant/opcode verification hardening, and memory/recursion/allocation budget checks.
+- **Zero-panic stability & unsafe memory safety:**
+  - Fixed Rust panics (`toml.parse` UTF-8 slicing, `signal.set`/`PriorityQueue.pop` `RefCell` reentrancy, `math.clamp` NaN, `audio.render_offline` underflow, `buffer.copy_from` overflow, `gltf`/`obj`/`font`/`postfx`/`terrain`/`tiled`/`jpeg` bounds, deep `Value` Drop stack overflow) and `unsafe` UB (`gui.rs` reentrant `&mut GuiState` & `WM_APP_OUT`, `audio_backend.rs`, `mem.rs`, `gfx.rs`, `ui.rs`, `catch_unwind` in Win32 window procs).
+- **HAL parity, registry parity & scripting DX:**
+  - Fixed silent cross-platform stubs (Linux X11 `gfx.text()`, `WM_DELETE_WINDOW`, non-blocking `poll_events`, headless `ui.window()`/`input.*` contracts, macOS `pbpaste` deadlock).
+  - Audited and aligned all 731 `FN_DOCS` + `GLOBAL_BUILTINS` signatures, arities, and return types in `src/registry.rs`, adding `parse_signature_arity_bounds` validation into `check_registry_integrity()` and tests.
+  - Added scripting ergonomics: UTF-8 BOM skipping in lexer, `eprint`/`eprintln`, `askane ... -- <args>` script arg passthrough, `sys.exit([code])` clean unwind in CLI scripts, `http.request`, `regex.captures`, and `term` enhancements.
 
 ---
 

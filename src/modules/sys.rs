@@ -57,14 +57,17 @@ fn sys_env(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
 }
 
 fn sys_exit(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
-    if vm.is_sandboxed() {
-        return Err("sys.exit() is disabled in sandbox mode".to_string());
-    }
     let code = match args {
         [] => 0,
         [Value::Int(c)] => *c as i32,
         _ => return Err("sys.exit() expects 0 or 1 integer argument".to_string()),
     };
+    if vm.cli_exit_allowed() {
+        return vm.request_exit(code);
+    }
+    if vm.is_sandboxed() {
+        return Err("sys.exit() is disabled in sandbox mode".to_string());
+    }
     process::exit(code);
 }
 

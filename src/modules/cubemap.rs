@@ -102,11 +102,25 @@ fn cubemap_from_colors(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         Some(v) if !matches!(v, Value::Unit) => expect_usize(v, "cubemap.from_colors() size")? as u32,
         _ => 4,
     };
-    let mut faces: Vec<Vec<u32>> = Vec::with_capacity(6);
-    for a in &args[0..6] {
-        let c = expect_color_u32(a, "cubemap.from_colors() color")?;
-        faces.push(vec![c; (size as usize).saturating_mul(size as usize)]);
+    if size == 0 || !size.is_power_of_two() || size > 2048 {
+        return Err("E_CUBEMAP_INVALID: cubemap size must be a power of two in 1..=2048".to_string());
     }
+    let total_bytes = (size as u64)
+        .saturating_mul(size as u64)
+        .saturating_mul(6)
+        .saturating_mul(4);
+    let mut colors = [0u32; 6];
+    for (i, a) in args[0..6].iter().enumerate() {
+        colors[i] = expect_color_u32(a, "cubemap.from_colors() color")?;
+    }
+    let faces = vm.budget_core().with_temp_charge(total_bytes, || {
+        let mut v: Vec<Vec<u32>> = Vec::with_capacity(6);
+        let px_count = (size as usize).saturating_mul(size as usize);
+        for c in colors {
+            v.push(vec![c; px_count]);
+        }
+        Ok(v)
+    })?;
     let arr: [Vec<u32>; 6] = faces
         .try_into()
         .map_err(|_| "E_CUBEMAP_INVALID: failed to build 6 faces".to_string())?;

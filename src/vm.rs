@@ -203,8 +203,10 @@ struct GreenTask {
     try_handlers: Vec<TryHandler>,
     cleanup_stack: Vec<CleanupEntry>,
     open_upvalues: Vec<Rc<RefCell<UpvalueState>>>,
+    reopen_upvalues: Vec<(usize, Rc<RefCell<UpvalueState>>)>,
     permissions: Permissions,
     sandboxed: bool,
+    instructions_left: u64,
     wait: TaskWait,
     wake_value: Option<Result<Value, String>>,
     result: Option<Result<Value, String>>,
@@ -375,6 +377,9 @@ pub struct VM {
     pak_mounts: Vec<Rc<crate::bundle::PakArchive>>,
     bundle_mode: crate::bundle::BundleMode,
     bundle_miss_log: RefCell<Vec<String>>,
+    fatal_error_active: std::cell::Cell<bool>,
+    exit_code: Option<i32>,
+    cli_exit_allowed: bool,
 }
 
 fn clean_display_path(p: &std::path::Path) -> String {
@@ -454,6 +459,9 @@ impl VM {
             pak_mounts: Vec::new(),
             bundle_mode: crate::bundle::BundleMode::Hermetic,
             bundle_miss_log: RefCell::new(Vec::new()),
+            fatal_error_active: std::cell::Cell::new(false),
+            exit_code: None,
+            cli_exit_allowed: false,
         };
         vm.register_natives();
         vm
@@ -505,8 +513,15 @@ impl VM {
             return Ok(None);
         };
         for pak in self.pak_mounts.iter().rev() {
-            if let Some(bytes) = pak.read_logical(&norm)? {
-                return Ok(Some(bytes));
+            match pak.read_logical(&norm) {
+                Ok(Some(bytes)) => return Ok(Some(bytes)),
+                Ok(None) => {}
+                Err(e) => {
+                    if e.contains("E_BUNDLE_CORRUPT") {
+                        self.fatal_error_active.set(true);
+                    }
+                    return Err(e);
+                }
             }
         }
         self.bundle_miss_log.borrow_mut().push(norm);
@@ -539,6 +554,19 @@ impl VM {
             for item in p.list_dir(raw_rel) {
                 if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&item)) {
                     out.push(item);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    pub fn pak_all_entry_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in &self.pak_mounts {
+            for e in &p.entries {
+                if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&e.name)) {
+                    out.push(e.name.clone());
                 }
             }
         }
@@ -618,12 +646,37 @@ impl VM {
             return false;
         };
         let rel_cache = format!("__askcache__/{}", cache_name);
-        self.resolve_path_with_roots_from(
+        self.resolve_path_with_roots_from_internal(
             &canon_parent,
             &rel_cache,
             &self.permissions.allow_write,
             self.permissions.restrict_write_to_explicit_roots,
             false,
+            true,
+        )
+        .is_ok()
+    }
+
+    pub fn can_write_cache_path(&self, target_path: &Path) -> bool {
+        if !self.use_bytecode_cache {
+            return false;
+        }
+        if self.permissions.allow_all {
+            return true;
+        }
+        let Some(s) = target_path.to_str() else {
+            return false;
+        };
+        let clean = s
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(s);
+        self.resolve_path_with_roots_from_internal(
+            &self.current_dir,
+            clean,
+            &self.permissions.allow_write,
+            self.permissions.restrict_write_to_explicit_roots,
+            false,
+            true,
         )
         .is_ok()
     }
@@ -784,6 +837,7 @@ impl VM {
     pub fn check_timeout(&self) -> Result<(), String> {
         if let Some(limit_ms) = self.permissions.max_duration_ms {
             if self.current_clock_ms() > limit_ms {
+                self.fatal_error_active.set(true);
                 return Err(format!("Execution timeout ({} ms exceeded)", limit_ms));
             }
         }
@@ -839,6 +893,7 @@ impl VM {
         if self.permissions.max_instructions.is_some() {
             if self.instructions_left < steps {
                 self.instructions_left = 0;
+                self.fatal_error_active.set(true);
                 return Err("Sandbox instruction limit exceeded".to_string());
             }
             self.instructions_left -= steps;
@@ -873,12 +928,27 @@ impl VM {
         }
     }
 
-    pub fn is_unrecoverable_error(err: &str) -> bool {
-        err.contains("Sandbox instruction limit exceeded")
-            || err.contains("Sandbox memory budget exceeded")
-            || err.contains("Sandbox I/O budget exceeded")
-            || err.contains("Execution timeout (")
-            || err.contains("E_BUNDLE_CORRUPT")
+    pub fn set_cli_exit_allowed(&mut self, allowed: bool) {
+        self.cli_exit_allowed = allowed;
+    }
+
+    pub fn cli_exit_allowed(&self) -> bool {
+        self.cli_exit_allowed
+    }
+
+    pub fn take_exit_code(&mut self) -> Option<i32> {
+        self.exit_code.take()
+    }
+
+    pub(crate) fn request_exit(&mut self, code: i32) -> Result<Value, String> {
+        self.exit_code = Some(code);
+        Err(format!("__ASKANE_EXIT__:{}", code))
+    }
+
+    pub fn is_fatal_active(&self) -> bool {
+        self.fatal_error_active.get()
+            || self.budget.fatal.load(std::sync::atomic::Ordering::Acquire)
+            || self.exit_code.is_some()
     }
 
     pub fn sleep_bounded(&mut self, ms: u64) -> Result<(), String> {
@@ -891,6 +961,7 @@ impl VM {
             if let Some(limit_ms) = self.permissions.max_duration_ms {
                 if next > limit_ms {
                     *vt = limit_ms;
+                    self.fatal_error_active.set(true);
                     return Err(format!("Execution timeout ({} ms exceeded)", limit_ms));
                 }
             }
@@ -904,11 +975,130 @@ impl VM {
                 if rem > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(rem));
                 }
+                self.fatal_error_active.set(true);
                 return Err(format!("Execution timeout ({} ms exceeded)", limit_ms));
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(ms));
         Ok(())
+    }
+
+    pub fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+        fn is_forbidden_v4(v4: std::net::Ipv4Addr) -> bool {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || o[0] >= 240
+        }
+        match ip {
+            std::net::IpAddr::V4(v4) => is_forbidden_v4(v4),
+            std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return is_forbidden_v4(v4);
+                }
+                let s = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (s[0] & 0xfe00) == 0xfc00
+                    || (s[0] & 0xffc0) == 0xfe80
+                    || (s[0] & 0xffc0) == 0xfec0
+                    || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
+            }
+        }
+    }
+
+    fn is_ip_explicitly_allowlisted(&self, ip: std::net::IpAddr) -> bool {
+        let Some(allowed) = &self.permissions.allow_net else {
+            return false;
+        };
+        if allowed.is_empty() {
+            return false;
+        }
+        let target_v4 = match ip {
+            std::net::IpAddr::V4(v4) => Some(v4),
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+        };
+        for entry in allowed {
+            let raw_host = if let Some(rest) = entry.strip_prefix('[') {
+                match rest.find(']') {
+                    Some(end) => &rest[..end],
+                    None => continue,
+                }
+            } else if entry.matches(':').count() == 1 {
+                entry.split(':').next().unwrap_or("")
+            } else {
+                entry.as_str()
+            };
+            if let Ok(parsed) = raw_host.parse::<std::net::IpAddr>() {
+                if parsed == ip {
+                    return true;
+                }
+                if let Some(tv4) = target_v4 {
+                    let parsed_v4 = match parsed {
+                        std::net::IpAddr::V4(v4) => Some(v4),
+                        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+                    };
+                    if parsed_v4 == Some(tv4) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn resolve_and_validate_addr(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<std::net::SocketAddr, String> {
+        use std::net::ToSocketAddrs;
+        let host_clean = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        if host_clean.is_empty()
+            || host_clean.len() > 255
+            || host_clean
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '\\')
+        {
+            return Err("Invalid or disallowed network address".to_string());
+        }
+        let authority = if host_clean.contains(':') {
+            format!("[{}]:{}", host_clean, port)
+        } else {
+            format!("{}:{}", host_clean, port)
+        };
+        self.check_host_port(&authority)?;
+        let addrs: Vec<std::net::SocketAddr> = (host_clean, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("Failed to resolve '{}': {}", authority, e))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("Failed to resolve '{}': no addresses", authority));
+        }
+        if !self.permissions.allow_all {
+            for addr in &addrs {
+                if Self::is_forbidden_ip(addr.ip()) && !self.is_ip_explicitly_allowlisted(addr.ip())
+                {
+                    return Err(format!(
+                        "Network access to private/loopback/link-local address '{}' ({}) is blocked in sandbox mode (pass --allow-net={} or --unsafe)",
+                        host_clean,
+                        addr.ip(),
+                        addr.ip()
+                    ));
+                }
+            }
+        }
+        Ok(addrs[0])
     }
 
     pub fn check_host_port(&self, authority: &str) -> Result<(), String> {
@@ -921,6 +1111,33 @@ impl VM {
         {
             return Err("Invalid or disallowed network address".to_string());
         }
+        let host_only = if authority.starts_with('[') {
+            let Some(end) = authority.find(']') else {
+                return Err("Invalid or disallowed network address".to_string());
+            };
+            let tail = &authority[end + 1..];
+            if !tail.is_empty() {
+                let Some(port_str) = tail.strip_prefix(':') else {
+                    return Err("Invalid or disallowed network address".to_string());
+                };
+                if port_str.parse::<u16>().is_err() {
+                    return Err("Invalid or disallowed network address".to_string());
+                }
+            }
+            &authority[..=end]
+        } else {
+            let mut parts = authority.split(':');
+            let host = parts.next().unwrap_or("");
+            if host.is_empty() {
+                return Err("Invalid or disallowed network address".to_string());
+            }
+            if let Some(port_str) = parts.next() {
+                if parts.next().is_some() || port_str.parse::<u16>().is_err() {
+                    return Err("Invalid or disallowed network address".to_string());
+                }
+            }
+            host
+        };
         if self.permissions.allow_all {
             return Ok(());
         }
@@ -932,18 +1149,15 @@ impl VM {
         if allowed.is_empty() {
             return Ok(());
         }
-        let host_only = if authority.starts_with('[') {
-            authority
-                .find(']')
-                .map(|i| &authority[..=i])
-                .unwrap_or(authority)
-        } else {
-            authority.split(':').next().unwrap_or(authority)
-        };
-        if allowed
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(authority) || p.eq_ignore_ascii_case(host_only))
-        {
+        let host_unbracketed = host_only
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host_only);
+        if allowed.iter().any(|p| {
+            p.eq_ignore_ascii_case(authority)
+                || p.eq_ignore_ascii_case(host_only)
+                || p.eq_ignore_ascii_case(host_unbracketed)
+        }) {
             Ok(())
         } else {
             Err(format!(
@@ -1038,6 +1252,7 @@ impl VM {
             if let Some(limit_ms) = self.permissions.max_duration_ms {
                 if next > limit_ms {
                     *vt = limit_ms;
+                    self.fatal_error_active.set(true);
                     return Err(format!("Execution timeout ({} ms exceeded)", limit_ms));
                 }
             }
@@ -1055,6 +1270,7 @@ impl VM {
                     if left > 0 {
                         std::thread::sleep(std::time::Duration::from_millis(left));
                     }
+                    self.fatal_error_active.set(true);
                     return Err(format!("Execution timeout ({} ms exceeded)", limit_ms));
                 }
             }
@@ -1085,7 +1301,14 @@ impl VM {
             if !has_sep && (cmd.contains('/') || cmd.contains('\\') || cmd.contains(':')) {
                 return false;
             }
-            c.eq_ignore_ascii_case(cmd)
+            #[cfg(windows)]
+            {
+                c.eq_ignore_ascii_case(cmd)
+            }
+            #[cfg(not(windows))]
+            {
+                c == cmd
+            }
         }) {
             Ok(())
         } else {
@@ -1101,42 +1324,66 @@ impl VM {
     }
 
     pub fn resolve_read_path(&self, input: &str) -> Result<PathBuf, String> {
-        self.resolve_path_with_roots_from(
+        if self.has_mounted_pak()
+            && self.bundle_mode == crate::bundle::BundleMode::Hermetic
+            && !self.permissions.allow_all
+            && self.permissions.allow_read.is_none()
+        {
+            return Err(format!(
+                "Bundle hermetic mode: host filesystem read '{}' is disabled",
+                input
+            ));
+        }
+        self.resolve_path_with_roots_from_internal(
             &self.current_dir,
             input,
             &self.permissions.allow_read,
             self.permissions.restrict_read_to_explicit_roots,
+            false,
             false,
         )
     }
 
     pub fn resolve_read_path_from(&self, base_dir: &Path, input: &str) -> Result<PathBuf, String> {
-        self.resolve_path_with_roots_from(
+        if self.has_mounted_pak()
+            && self.bundle_mode == crate::bundle::BundleMode::Hermetic
+            && !self.permissions.allow_all
+            && self.permissions.allow_read.is_none()
+        {
+            return Err(format!(
+                "Bundle hermetic mode: host filesystem read '{}' is disabled",
+                input
+            ));
+        }
+        self.resolve_path_with_roots_from_internal(
             base_dir,
             input,
             &self.permissions.allow_read,
             self.permissions.restrict_read_to_explicit_roots,
             false,
+            false,
         )
     }
 
     pub fn resolve_write_path(&self, input: &str) -> Result<PathBuf, String> {
-        self.resolve_path_with_roots_from(
+        self.resolve_path_with_roots_from_internal(
             &self.current_dir,
             input,
             &self.permissions.allow_write,
             self.permissions.restrict_write_to_explicit_roots,
             false,
+            false,
         )
     }
 
     pub fn resolve_write_link_or_path(&self, input: &str) -> Result<PathBuf, String> {
-        self.resolve_path_with_roots_from(
+        self.resolve_path_with_roots_from_internal(
             &self.current_dir,
             input,
             &self.permissions.allow_write,
             self.permissions.restrict_write_to_explicit_roots,
             true,
+            false,
         )
     }
 
@@ -1163,13 +1410,14 @@ impl VM {
         Ok(existing)
     }
 
-    fn resolve_path_with_roots_from(
+    fn resolve_path_with_roots_from_internal(
         &self,
         base_dir: &Path,
         input: &str,
         extra_roots: &Option<Vec<PathBuf>>,
         restrict_explicit: bool,
         preserve_leaf_symlink: bool,
+        allow_internal_cache: bool,
     ) -> Result<PathBuf, String> {
         if input.is_empty() || input.contains('\0') {
             return Err("invalid path".to_string());
@@ -1183,7 +1431,11 @@ impl VM {
         if self.permissions.allow_all {
             return Ok(candidate);
         }
-        if input.starts_with("\\\\") || input.starts_with("//") {
+        let raw_bytes = input.as_bytes();
+        if raw_bytes.len() >= 2
+            && matches!(raw_bytes[0], b'/' | b'\\')
+            && matches!(raw_bytes[1], b'/' | b'\\')
+        {
             return Err("path is outside the sandbox policy (UNC or device namespace)".to_string());
         }
         // Reject Windows device names, alternate data streams, drive-relative paths,
@@ -1191,8 +1443,8 @@ impl VM {
         for component in raw.components() {
             match component {
                 std::path::Component::Prefix(prefix) => {
-                    let s = prefix.as_os_str().to_string_lossy();
-                    if !raw.is_absolute() || s.starts_with("\\\\") || s.starts_with("//") {
+                    let is_plain_disk = matches!(prefix.kind(), std::path::Prefix::Disk(_));
+                    if !raw.is_absolute() || !is_plain_disk {
                         return Err(
                             "path is outside the sandbox policy (device or UNC prefix)".to_string()
                         );
@@ -1200,7 +1452,18 @@ impl VM {
                 }
                 std::path::Component::Normal(name) => {
                     let name = name.to_string_lossy();
-                    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+                    if !allow_internal_cache && name.eq_ignore_ascii_case("__askcache__") {
+                        return Err(
+                            "path is outside the sandbox policy (internal cache '__askcache__' is protected)"
+                                .to_string(),
+                        );
+                    }
+                    let stem = name
+                        .split('.')
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches(' ')
+                        .to_ascii_uppercase();
                     let is_com_lpt = (stem.starts_with("COM") || stem.starts_with("LPT"))
                         && stem.len() >= 4
                         && stem[3..].chars().all(|c| {
@@ -1278,6 +1541,16 @@ impl VM {
         let Some(lexical) = normalize_lexical(raw, base_dir) else {
             return Err(format!("path '{}' is outside the sandbox", input));
         };
+        if !allow_internal_cache
+            && lexical
+                .iter()
+                .any(|seg| seg.eq_ignore_ascii_case("__askcache__"))
+        {
+            return Err(
+                "path is outside the sandbox policy (internal cache '__askcache__' is protected)"
+                    .to_string(),
+            );
+        }
         let mut lexical_roots = Vec::new();
         if !restrict_explicit {
             if let Some(r) = normalize_lexical(&self.sandbox_root, base_dir) {
@@ -1336,7 +1609,7 @@ impl VM {
         if preserve_leaf_symlink
             && candidate
                 .symlink_metadata()
-                .is_ok_and(|m| m.file_type().is_symlink())
+                .is_ok_and(|m| crate::modules::fs::is_symlink_or_reparse_point(&m))
         {
             let Some(parent) = candidate.parent() else {
                 return Err(format!("path '{}' is outside the sandbox", input));
@@ -1350,7 +1623,7 @@ impl VM {
                 parent
             };
             let canon_parent = Self::canonicalize_existing_prefix(parent_path)
-                .map_err(|e| format!("path '{}': {}", input, e))?;
+                .map_err(|_| format!("path '{}' is outside the sandbox", input))?;
             let Some(parent_lex) = normalize_lexical(&canon_parent, &self.current_dir) else {
                 return Err(format!("path '{}' is outside the sandbox", input));
             };
@@ -1361,16 +1634,21 @@ impl VM {
         }
 
         // Canonicalize the deepest existing ancestor to catch symlinks/junctions inside the root.
-        let existing = Self::canonicalize_existing_prefix(&candidate).map_err(|e| {
-            if e == "path has no existing ancestor" {
-                format!("path '{}' is outside the sandbox", input)
-            } else {
-                format!("path '{}': {}", input, e)
-            }
-        })?;
+        let existing = Self::canonicalize_existing_prefix(&candidate)
+            .map_err(|_| format!("path '{}' is outside the sandbox", input))?;
         let Some(existing_lex) = normalize_lexical(&existing, &self.current_dir) else {
             return Err(format!("path '{}' is outside the sandbox", input));
         };
+        if !allow_internal_cache
+            && existing_lex
+                .iter()
+                .any(|seg| seg.eq_ignore_ascii_case("__askcache__"))
+        {
+            return Err(
+                "path is outside the sandbox policy (internal cache '__askcache__' is protected)"
+                    .to_string(),
+            );
+        }
         if allowed_roots.iter().any(|r| existing_lex.starts_with(r)) {
             Ok(existing)
         } else {
@@ -1382,6 +1660,8 @@ impl VM {
         let natives: &[(&str, fn(&mut VM, &[Value]) -> Result<Value, String>)] = &[
             ("print", native_print),
             ("println", native_println),
+            ("eprint", native_eprint),
+            ("eprintln", native_eprintln),
             ("len", native_len),
             ("push", native_push),
             ("pop", native_pop),
@@ -1445,9 +1725,6 @@ impl VM {
             ("__pairs", native_pairs),
             ("__pipe_map", native_map),
             ("__tag_eval", native_tag_eval),
-            ("__check_needs", native_check_needs),
-            ("__close_resource", native_close_resource),
-            ("__sleep_checked", native_sleep_checked),
             ("__run_spec", native_run_spec),
             ("__record_spec", native_record_spec),
             ("unique", native_unique),
@@ -1457,6 +1734,9 @@ impl VM {
             ("has", native_has),
             ("is_main", native_is_main),
             ("read_line", native_read_line),
+            ("read_line_opt", native_read_line_opt),
+            ("stdin_read_all", native_stdin_read_all),
+            ("stdin_read_bytes", native_stdin_read_bytes),
             ("clock", native_clock),
         ];
 
@@ -1500,6 +1780,8 @@ impl VM {
         if self.frames.is_empty() {
             self.instructions_left = self.permissions.max_instructions.unwrap_or(u64::MAX);
             self.step_counter = 0;
+            self.fatal_error_active.set(false);
+            self.exit_code = None;
             self.budget
                 .reset(self.permissions.max_memory_bytes, self.permissions.max_io_bytes);
             self.run_start = Instant::now();
@@ -1514,6 +1796,9 @@ impl VM {
             self.deferred_error_file = None;
             self.scheduler.reset();
             self.ic_epoch = self.ic_epoch.wrapping_add(1).max(1);
+            for slot in &mut self.module_ic {
+                slot.4 = Value::Unit;
+            }
             if self.profile_enabled {
                 self.profile_stats.clear();
                 self.profile_frames.clear();
@@ -1525,6 +1810,7 @@ impl VM {
             upvalues: Vec::new(),
             base_dir,
             source_file,
+            captured_policy: None,
         });
         let base_depth = self.frames.len();
         let stack_base = self.stack.len();
@@ -1544,7 +1830,7 @@ impl VM {
         match self.execute(base_depth) {
             Ok(v) => Ok(v),
             Err(e) => {
-                let run_defers = !Self::is_unrecoverable_error(&e);
+                let run_defers = self.exit_code.is_some() || !self.is_fatal_active();
                 let _ = self.unwind_cleanups_to_len(prev_cleanup_len, run_defers);
                 if base_depth > 0 {
                     self.record_deferred_frames(base_depth);
@@ -1731,7 +2017,7 @@ impl VM {
         field_names: &[String],
         field_vals: &[Value],
     ) -> Result<Value, String> {
-        let base_vals = match spread {
+        let base_vals = match &spread {
             Some(Value::StructInstance(inst)) => {
                 if !Rc::ptr_eq(&inst.def, def) {
                     return Err(format!(
@@ -1800,7 +2086,7 @@ impl VM {
                     let res = self.call_value(fmt_fn, &[val.clone()]);
                     self.fmt_depth -= 1;
                     let out = res?;
-                    return Ok(match out {
+                    return Ok(match &out {
                         Value::Str(s) => s.as_ref().clone(),
                         other => format!("{}", other),
                     });
@@ -1896,7 +2182,14 @@ impl VM {
                     attr
                 )),
             },
-            Value::Str(_) | Value::List(_) | Value::Set(_) | Value::Bytes(_) | Value::Sound(_) => {
+            Value::Str(_)
+            | Value::List(_)
+            | Value::Set(_)
+            | Value::Bytes(_)
+            | Value::Sound(_)
+            | Value::Range(_)
+            | Value::Buffer(_)
+            | Value::Image(_) => {
                 if let Some((name, func)) = resolve_builtin_method(&obj, attr) {
                     Ok(Value::BoundMethod(Rc::new(BoundMethod {
                         receiver: obj,
@@ -1922,7 +2215,7 @@ impl VM {
     }
 
     pub fn call_value(&mut self, callee: Value, args: &[Value]) -> Result<Value, String> {
-        match callee {
+        match &callee {
             Value::NativeFn(native) => {
                 let enter_step = self.step_counter;
                 let enter_time = if self.profile_enabled {
@@ -1950,9 +2243,10 @@ impl VM {
                     ));
                 }
                 let names = &def.field_names[..args.len()];
-                self.instantiate_struct(&def, None, names, args)
+                self.instantiate_struct(def, None, names, args)
             }
-            Value::Closure(closure) => {
+            Value::Closure(closure_ref) => {
+                let closure = Rc::clone(closure_ref);
                 if self.frames.len() >= MAX_CALL_DEPTH {
                     return Err(format!(
                         "Stack overflow (maximum call depth {} exceeded)",
@@ -1973,6 +2267,8 @@ impl VM {
                     };
                 self.stack.push(Value::Closure(closure.clone()));
                 self.stack.extend(slots);
+                let new_depth = self.frames.len() + 1;
+                self.push_closure_policy_if_needed(&closure, new_depth);
                 self.frames.push(CallFrame {
                     closure,
                     ip: 0,
@@ -1990,7 +2286,7 @@ impl VM {
                 match self.execute(base_depth) {
                     Ok(v) => Ok(v),
                     Err(e) => {
-                        let run_defers = !Self::is_unrecoverable_error(&e);
+                        let run_defers = self.exit_code.is_some() || !self.is_fatal_active();
                         let _ = self.unwind_cleanups_to_len(prev_cleanup_len, run_defers);
                         if base_depth > 0 {
                             self.record_deferred_frames(base_depth);
@@ -2027,9 +2323,7 @@ impl VM {
             match self.execute_fast(target_depth) {
                 Ok(val) => break 'exec Ok(val),
                 Err(mut err) => 'dispatch_err: loop {
-                    if Self::is_unrecoverable_error(&err)
-                        || err == "Deadlock: all tasks are blocked"
-                    {
+                    if self.is_fatal_active() {
                         break 'exec Err(err);
                     }
                     if let Some(handler) = self.try_handlers.last().cloned() {
@@ -2039,11 +2333,19 @@ impl VM {
                                 if let Err(cleanup_err) =
                                     self.unwind_cleanups_to_len(handler.cleanup_len, true)
                                 {
-                                    if Self::is_unrecoverable_error(&cleanup_err) {
+                                    if self.is_fatal_active() {
                                         break 'exec Err(cleanup_err);
                                     }
                                     err = cleanup_err;
                                 }
+                            }
+                            if !self.extra_arg_frames.is_empty() {
+                                self.pop_extra_arg_bits_cold(handler.frame_depth + 1);
+                            }
+                            if !self.profile_frames.is_empty() {
+                                let cur_task = self.scheduler.current_task_id;
+                                self.profile_frames
+                                    .retain(|&(d, tid, _, _)| tid != cur_task || d <= handler.frame_depth);
                             }
                             self.frames.truncate(handler.frame_depth);
                             if !self.open_upvalues.is_empty() {
@@ -2101,10 +2403,12 @@ impl VM {
     ) -> Result<(), String> {
         if self.permissions.max_instructions.is_some() && self.instructions_left < needed {
             self.instructions_left = 0;
+            self.fatal_error_active.set(true);
             return Err("Sandbox instruction limit exceeded".to_string());
         }
         if let Some(limit_ms) = self.permissions.max_duration_ms {
             if self.current_clock_ms() > limit_ms {
+                self.fatal_error_active.set(true);
                 return Err(format!("Execution timeout ({} ms exceeded)", limit_ms));
             }
         }
@@ -2754,12 +3058,12 @@ impl VM {
                             if closure_ref.proto.arity as usize == argc_usize
                                 && !closure_ref.proto.is_variadic
                                 && argc_usize <= 64
+                                && closure_ref.captured_policy.is_none()
                                 && self.frames.len() < MAX_CALL_DEPTH =>
                         {
-                            let Value::Closure(closure) =
-                                std::mem::replace(&mut self.stack[callee_idx], Value::Unit)
-                            else {
-                                unreachable!()
+                            let closure = match std::mem::replace(&mut self.stack[callee_idx], Value::Unit) {
+                                Value::Closure(ref c) => Rc::clone(c),
+                                _ => unreachable!(),
                             };
                             let arg_mask = if argc_usize < 64 {
                                 (1u64 << argc_usize) - 1
@@ -2861,15 +3165,29 @@ impl VM {
                 Op::TailCall(argc) => {
                     let argc_usize = argc as usize;
                     let callee_idx = self.stack.len() - 1 - argc_usize;
+                    let cur_fdepth = self.frames.len();
+                    let has_frame_defer = self
+                        .cleanup_stack
+                        .iter()
+                        .rev()
+                        .take_while(|e| e.frame_depth >= cur_fdepth)
+                        .any(|e| matches!(e.kind, CleanupKind::Defer(_)));
                     if let Value::Closure(closure_ref) = &self.stack[callee_idx] {
                         let fixed_fast = closure_ref.proto.arity as usize == argc_usize
                             && !closure_ref.proto.is_variadic;
-                        let Value::Closure(closure) =
-                            std::mem::replace(&mut self.stack[callee_idx], Value::Unit)
-                        else {
-                            unreachable!()
+                        let same_policy = match (&cur_closure.captured_policy, &closure_ref.captured_policy) {
+                            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                            (_, None) => true,
+                            (None, Some(_)) => false,
                         };
-                        if self.frames.len() < 16 {
+                        let closure = match std::mem::replace(&mut self.stack[callee_idx], Value::Unit) {
+                            Value::Closure(ref c) => Rc::clone(c),
+                            _ => unreachable!(),
+                        };
+                        if self.frames.len() < 16 || has_frame_defer {
+                            if self.frames.len() >= MAX_CALL_DEPTH {
+                                bail_vm!(err_call_overflow(chunk.lines[op_ip]));
+                            }
                             let (arg_mask, extra_arg_bits) = if fixed_fast {
                                 make_positional_arg_bits(argc_usize)
                             } else {
@@ -2888,6 +3206,8 @@ impl VM {
                             cur_base = callee_idx;
                             ip = 0;
                             proto_id = cur_closure.proto.ic_id;
+                            let new_depth = self.frames.len() + 1;
+                            self.push_closure_policy_if_needed(&closure, new_depth);
                             self.frames.push(CallFrame {
                                 closure,
                                 ip: 0,
@@ -2899,10 +3219,11 @@ impl VM {
                                 self.push_extra_arg_bits_cold(d, extra);
                             }
                             if self.profile_enabled {
-                                flush_vm_steps!();
+                                flush_only!();
                                 let d = self.frames.len();
                                 self.push_profile_frame_cold(d);
                             }
+                            refresh_sync_limit!();
                         } else {
                             let line = chunk.lines[op_ip];
                             self.frames.last_mut().unwrap().ip = ip;
@@ -2936,6 +3257,10 @@ impl VM {
                             cur_closure = closure.clone();
                             ip = 0;
                             proto_id = cur_closure.proto.ic_id;
+                            let cur_depth = self.frames.len();
+                            if !same_policy {
+                                self.push_closure_policy_if_needed(&closure, cur_depth);
+                            }
                             let frame = self.frames.last_mut().unwrap();
                             frame.closure = closure;
                             frame.ip = 0;
@@ -2945,10 +3270,11 @@ impl VM {
                                 self.push_extra_arg_bits_cold(d, extra);
                             }
                             if self.profile_enabled {
-                                flush_vm_steps!();
+                                flush_only!();
                                 let d = self.frames.len();
                                 self.push_profile_frame_cold(d);
                             }
+                            refresh_sync_limit!();
                         }
                     } else {
                         let line = chunk.lines[op_ip];
@@ -2960,6 +3286,14 @@ impl VM {
                         let res = try_vm!(self
                             .call_value(callee, &args)
                             .map_err(|e| format!("[line {}] {}", line, e)));
+                        if !self.cleanup_stack.is_empty()
+                            && self
+                                .cleanup_stack
+                                .last()
+                                .is_some_and(|e| e.frame_depth >= cur_fdepth)
+                        {
+                            try_vm!(self.unwind_cleanups_scope(cur_fdepth, 0, true));
+                        }
                         refresh_sync_limit!();
                         let frame = self.frames.pop().unwrap();
                         if self.profile_enabled
@@ -3042,11 +3376,22 @@ impl VM {
                     }
                     let base_dir = cur_closure.base_dir.clone();
                     let source_file = cur_closure.source_file.clone();
+                    let in_sandbox_scope = cur_closure.captured_policy.is_some()
+                        || self
+                            .cleanup_stack
+                            .iter()
+                            .any(|e| matches!(e.kind, CleanupKind::Sandbox(_)));
+                    let captured_policy = if in_sandbox_scope {
+                        Some(Rc::new(self.permissions.clone()))
+                    } else {
+                        None
+                    };
                     self.stack.push(Value::Closure(Rc::new(Closure {
                         proto,
                         upvalues,
                         base_dir,
                         source_file,
+                        captured_policy,
                     })));
                 }
                 Op::MakeList(count) => {
@@ -3137,8 +3482,9 @@ impl VM {
                     let val = self.stack.pop().unwrap();
                     let idx_val = self.stack.pop().unwrap();
                     let obj_val = self.stack.pop().unwrap();
-                    match (obj_val, idx_val) {
-                        (Value::List(list), Value::Int(i)) if i >= 0 => {
+                    match (&obj_val, &idx_val) {
+                        (Value::List(list), Value::Int(i)) if *i >= 0 => {
+                            let i = *i;
                             let u = i as usize;
                             let mut borrowed = list.borrow_mut();
                             if u >= borrowed.len() {
@@ -3152,7 +3498,7 @@ impl VM {
                             borrowed[u] = val.clone();
                             self.stack.push(val);
                         }
-                        (obj_val, idx_val) => {
+                        _ => {
                             let res = try_vm!(self.cold_set_index_slow(
                                 obj_val,
                                 idx_val,
@@ -3178,7 +3524,16 @@ impl VM {
                             }
                             if !matches!(
                                 attr_name,
-                                "keys" | "values" | "entries" | "has" | "get" | "remove" | "len"
+                                "keys"
+                                    | "values"
+                                    | "entries"
+                                    | "has"
+                                    | "get"
+                                    | "remove"
+                                    | "len"
+                                    | "is_empty"
+                                    | "clear"
+                                    | "merge"
                             ) {
                                 self.stack[len - 1] = Value::Unit;
                                 continue;
@@ -3288,7 +3643,10 @@ impl VM {
                     let (Value::Int(idx), Value::Int(end)) =
                         (&self.stack[iter_pos + 1], &self.stack[iter_pos + 2])
                     else {
-                        unreachable!();
+                        bail_vm!(format!(
+                            "[line {}] Invalid loop iterator state",
+                            chunk.lines[op_ip]
+                        ));
                     };
                     let idx = *idx;
                     let end = *end;
@@ -3300,14 +3658,25 @@ impl VM {
                             Value::Range(_) => Value::Int(idx),
                             Value::List(l) => {
                                 let b = l.borrow();
-                                if (idx as usize) >= b.len() {
+                                if idx < 0 || (idx as usize) >= b.len() {
                                     ip = exit_ip;
                                     continue;
                                 }
                                 b[idx as usize].clone()
                             }
-                            Value::Bytes(b) => Value::Int(b[idx as usize] as i64),
-                            _ => unreachable!(),
+                            Value::Bytes(b) => {
+                                if idx < 0 || (idx as usize) >= b.len() {
+                                    ip = exit_ip;
+                                    continue;
+                                }
+                                Value::Int(b[idx as usize] as i64)
+                            }
+                            _ => {
+                                bail_vm!(format!(
+                                    "[line {}] Invalid iterable in ForIter",
+                                    chunk.lines[op_ip]
+                                ));
+                            }
                         };
                         self.stack[iter_pos + 1] = Value::Int(next_idx);
                         self.stack.push(item);
@@ -3320,19 +3689,19 @@ impl VM {
                     };
                     let val = self.stack.pop().unwrap();
                     let obj = self.stack.pop().unwrap();
-                    match obj {
+                    match &obj {
                         Value::Dict(dict) => {
                             let mut map = dict.borrow_mut();
                             if let Some(slot) = map.get_mut(attr) {
                                 *slot = val.clone();
                             } else {
                                 drop(map);
-                                try_vm!(self.cold_dict_insert_attr(&dict, attr, &val));
+                                try_vm!(self.cold_dict_insert_attr(dict, attr, &val));
                             }
                             self.stack.push(val);
                         }
-                        other => {
-                            try_vm!(self.cold_set_attr_other(other, attr, &val, chunk.lines[op_ip]));
+                        _ => {
+                            try_vm!(self.cold_set_attr_other(obj, attr, &val, chunk.lines[op_ip]));
                             self.stack.push(val);
                         }
                     }
@@ -3348,6 +3717,9 @@ impl VM {
                     self.cold_op_make_module(chunk, name_idx, count);
                 }
                 Op::SetupTry(catch_ip) => {
+                    if self.try_handlers.len() >= 1024 {
+                        bail_vm!("Maximum nested try depth exceeded".to_string());
+                    }
                     self.try_handlers.push(TryHandler {
                         frame_depth: self.frames.len(),
                         stack_len: self.stack.len(),
@@ -3356,7 +3728,16 @@ impl VM {
                     });
                 }
                 Op::PopTry => {
-                    self.try_handlers.pop();
+                    let cur_depth = self.frames.len();
+                    if self
+                        .try_handlers
+                        .last()
+                        .is_some_and(|h| h.frame_depth == cur_depth)
+                    {
+                        self.try_handlers.pop();
+                    } else {
+                        bail_vm!("Bytecode error: PopTry without matching SetupTry in current frame".to_string());
+                    }
                 }
                 Op::Throw => {
                     self.frames.last_mut().unwrap().ip = ip;
@@ -3364,15 +3745,42 @@ impl VM {
                     bail_vm!(val.to_string());
                 }
                 Op::PushDefer(scope_depth) => {
+                    if self.cleanup_stack.len() >= 4096 {
+                        bail_vm!("Maximum active defer/sandbox cleanup depth exceeded".to_string());
+                    }
                     let val = self.stack.pop().unwrap();
-                    let Value::Closure(closure) = val else {
-                        unreachable!("PushDefer expects closure");
+                    let Value::Closure(ref closure) = val else {
+                        bail_vm!("Bytecode error: PushDefer expects closure".to_string());
                     };
                     self.cleanup_stack.push(CleanupEntry {
                         frame_depth: self.frames.len(),
                         scope_depth,
-                        kind: CleanupKind::Defer(closure),
+                        kind: CleanupKind::Defer(Rc::clone(closure)),
                     });
+                }
+                Op::CheckNeeds => {
+                    flush_vm_steps!();
+                    self.frames.last_mut().unwrap().ip = ip;
+                    let line = chunk.lines[op_ip];
+                    let caps = self.stack.pop().unwrap();
+                    try_vm!(native_check_needs(self, &[caps]).map_err(|e| format!("[line {}] {}", line, e)));
+                    refresh_sync_limit!();
+                }
+                Op::CloseResource => {
+                    flush_vm_steps!();
+                    self.frames.last_mut().unwrap().ip = ip;
+                    let line = chunk.lines[op_ip];
+                    let res = self.stack.pop().unwrap();
+                    try_vm!(native_close_resource(self, &[res]).map_err(|e| format!("[line {}] {}", line, e)));
+                    refresh_sync_limit!();
+                }
+                Op::SleepChecked => {
+                    flush_vm_steps!();
+                    self.frames.last_mut().unwrap().ip = ip;
+                    let line = chunk.lines[op_ip];
+                    let ms = self.stack.pop().unwrap();
+                    try_vm!(native_sleep_checked(self, &[ms]).map_err(|e| format!("[line {}] {}", line, e)));
+                    refresh_sync_limit!();
                 }
                 Op::EnterSandbox(scope_depth) => {
                     flush_only!();
@@ -3822,19 +4230,43 @@ impl VM {
     fn cold_op_in(&mut self, line: usize) -> Result<bool, String> {
         let container = self.stack.pop().unwrap();
         let needle = self.stack.pop().unwrap();
-        match (needle, container) {
+        match (&needle, &container) {
             (Value::Str(sub), Value::Str(s)) => Ok(s.contains(sub.as_str())),
             (Value::Int(byte), Value::Bytes(b)) => {
-                Ok((0..=255).contains(&byte) && b.contains(&(byte as u8)))
+                Ok((0..=255).contains(byte) && b.contains(&(*byte as u8)))
             }
             (Value::Bytes(sub), Value::Bytes(b)) => {
-                Ok(sub.is_empty() || b.windows(sub.len()).any(|w| w == sub.as_slice()))
+                if sub.is_empty() {
+                    return Ok(true);
+                }
+                if sub.len() > b.len() {
+                    return Ok(false);
+                }
+                let mut steps: u64 = 0;
+                for w in b.windows(sub.len()) {
+                    steps = steps.saturating_add(1);
+                    if steps & 4095 == 0 {
+                        self.charge_work(4096)
+                            .map_err(|e| format!("[line {}] {}", line, e))?;
+                        self.check_timeout()
+                            .map_err(|e| format!("[line {}] {}", line, e))?;
+                    }
+                    if w == sub.as_slice() {
+                        return Ok(true);
+                    }
+                }
+                let rem = steps & 4095;
+                if rem > 0 {
+                    self.charge_work(rem)
+                        .map_err(|e| format!("[line {}] {}", line, e))?;
+                }
+                Ok(false)
             }
-            (val, Value::List(l)) => {
+            (_, Value::List(l)) => {
                 let items = l.borrow().clone();
                 for item in items.iter() {
                     if item
-                        .equals_vm(&val, self)
+                        .equals_vm(&needle, self)
                         .map_err(|e| format!("[line {}] {}", line, e))?
                     {
                         return Ok(true);
@@ -3842,20 +4274,20 @@ impl VM {
                 }
                 Ok(false)
             }
-            (val, Value::Set(s)) => Ok(s.borrow().contains(&val)),
+            (_, Value::Set(s)) => Ok(s.borrow().contains(&needle)),
             (Value::Str(k), Value::Dict(d)) => Ok(d.borrow().contains_key(k.as_str())),
-            (Value::Int(n), Value::Range(r)) => Ok(n >= r.start && n < r.end),
-            (val, Value::StructInstance(inst)) => {
+            (Value::Int(n), Value::Range(r)) => Ok(*n >= r.start && *n < r.end),
+            (_, Value::StructInstance(inst)) => {
                 let Some(method) = inst.def.methods.get("contains").cloned() else {
                     return Err(format!(
                         "[line {}] Cannot check '{}' in '{}'",
                         line,
-                        val.type_name(),
+                        needle.type_name(),
                         inst.def.name
                     ));
                 };
                 let res = self
-                    .call_value(method, &[Value::StructInstance(inst), val])
+                    .call_value(method, &[Value::StructInstance(Rc::clone(inst)), needle])
                     .map_err(|e| format!("[line {}] {}", line, e))?;
                 Ok(res.is_truthy())
             }
@@ -3878,8 +4310,9 @@ impl VM {
         target_depth: usize,
     ) -> Result<bool, String> {
         let callee = std::mem::replace(&mut self.stack[callee_idx], Value::Unit);
-        match callee {
-            Value::Closure(closure) => {
+        match &callee {
+            Value::Closure(closure_ref) => {
+                let closure = Rc::clone(closure_ref);
                 if self.frames.len() >= MAX_CALL_DEPTH {
                     return Err(err_call_overflow(line));
                 }
@@ -3896,6 +4329,8 @@ impl VM {
                     self.stack.extend(slots);
                     bits
                 };
+                let new_depth = self.frames.len() + 1;
+                self.push_closure_policy_if_needed(&closure, new_depth);
                 self.frames.push(CallFrame {
                     closure,
                     ip: 0,
@@ -3941,8 +4376,9 @@ impl VM {
                 combined.extend(self.stack.drain(callee_idx + 1..));
                 self.stack.truncate(callee_idx);
                 let func = m.func.clone();
-                match func {
-                    Value::Closure(closure) => {
+                match &func {
+                    Value::Closure(closure_ref) => {
+                        let closure = Rc::clone(closure_ref);
                         if self.frames.len() >= MAX_CALL_DEPTH {
                             return Err(err_call_overflow(line));
                         }
@@ -3951,6 +4387,8 @@ impl VM {
                             .map_err(|e| format!("[line {}] {}", line, e))?;
                         self.stack.push(Value::Unit);
                         self.stack.extend(slots);
+                        let new_depth = self.frames.len() + 1;
+                        self.push_closure_policy_if_needed(&closure, new_depth);
                         self.frames.push(CallFrame {
                             closure,
                             ip: 0,
@@ -3969,7 +4407,7 @@ impl VM {
                     }
                     other => {
                         let res = self
-                            .call_value(other, &combined)
+                            .call_value(other.clone(), &combined)
                             .map_err(|e| format!("[line {}] {}", line, e))?;
                         if let Some(req) = self.scheduler.pending_yield.take() {
                             self.resume_after_suspend(req, target_depth)?;
@@ -4021,8 +4459,9 @@ impl VM {
         let pos_args = self.stack[callee_idx + 1..callee_idx + 1 + pos_argc].to_vec();
         let kw_vals = self.stack[callee_idx + 1 + pos_argc..].to_vec();
         self.stack.truncate(callee_idx);
-        match callee {
-            Value::Closure(closure) => {
+        match &callee {
+            Value::Closure(closure_ref) => {
+                let closure = Rc::clone(closure_ref);
                 if self.frames.len() >= MAX_CALL_DEPTH {
                     return Err(err_call_overflow(line));
                 }
@@ -4031,6 +4470,8 @@ impl VM {
                     .map_err(|e| format!("[line {}] {}", line, e))?;
                 self.stack.push(Value::Unit);
                 self.stack.extend(slots);
+                let new_depth = self.frames.len() + 1;
+                self.push_closure_policy_if_needed(&closure, new_depth);
                 self.frames.push(CallFrame {
                     closure,
                     ip: 0,
@@ -4051,8 +4492,9 @@ impl VM {
                 let mut combined = Vec::with_capacity(1 + pos_args.len());
                 combined.push(m.receiver.clone());
                 combined.extend(pos_args);
-                match m.func.clone() {
-                    Value::Closure(closure) => {
+                match &m.func {
+                    Value::Closure(closure_ref) => {
+                        let closure = Rc::clone(closure_ref);
                         if self.frames.len() >= MAX_CALL_DEPTH {
                             return Err(err_call_overflow(line));
                         }
@@ -4061,6 +4503,8 @@ impl VM {
                             .map_err(|e| format!("[line {}] {}", line, e))?;
                         self.stack.push(Value::Unit);
                         self.stack.extend(slots);
+                        let new_depth = self.frames.len() + 1;
+                        self.push_closure_policy_if_needed(&closure, new_depth);
                         self.frames.push(CallFrame {
                             closure,
                             ip: 0,
@@ -4170,14 +4614,14 @@ impl VM {
             None
         };
         let target = self.stack.pop().unwrap();
-        let Value::StructDef(def) = target else {
+        let Value::StructDef(ref def) = target else {
             return Err(format!(
                 "[line {}] Expected struct type before '{{ ... }}', got '{}'",
                 line,
                 target.type_name()
             ));
         };
-        self.instantiate_struct(&def, spread, &field_names, &field_vals)
+        self.instantiate_struct(def, spread, &field_names, &field_vals)
             .map_err(|e| format!("[line {}] {}", line, e))
     }
 
@@ -4213,13 +4657,20 @@ impl VM {
             }
             (Value::Str(s), Value::Int(i)) => {
                 let i = *i;
-                let chars: Vec<char> = s.chars().collect();
-                let slen = chars.len() as i64;
-                let actual = if i < 0 { slen + i } else { i };
-                if actual < 0 || actual >= slen {
-                    return Err(err_oob(line, "string", i, slen));
+                let ch = if i >= 0 {
+                    s.chars().nth(i as usize)
+                } else {
+                    let slen = s.chars().count() as i64;
+                    let actual = slen + i;
+                    if actual < 0 || actual >= slen {
+                        return Err(err_oob(line, "string", i, slen));
+                    }
+                    s.chars().nth(actual as usize)
+                };
+                match ch {
+                    Some(c) => Ok(Value::from_str(c.to_string())),
+                    None => Err(err_oob(line, "string", i, s.chars().count() as i64)),
                 }
-                Ok(Value::from_str(chars[actual as usize].to_string()))
             }
             (Value::Range(r), Value::Int(i)) => {
                 let (start, end, i) = (r.start, r.end, *i);
@@ -4258,8 +4709,9 @@ impl VM {
         val: Value,
         line: usize,
     ) -> Result<Value, String> {
-        match (obj_val, idx_val) {
+        match (&obj_val, &idx_val) {
             (Value::List(list), Value::Int(i)) => {
+                let i = *i;
                 let mut borrowed = list.borrow_mut();
                 let len = borrowed.len() as i64;
                 let actual = if i < 0 { len + i } else { i };
@@ -4282,7 +4734,7 @@ impl VM {
                 }
                 Ok(val)
             }
-            (o, i) => Err(err_index_assign(line, &o, &i)),
+            (o, i) => Err(err_index_assign(line, o, i)),
         }
     }
 
@@ -4365,7 +4817,7 @@ impl VM {
             };
             Ok((s, e))
         };
-        match obj_val {
+        match &obj_val {
             Value::List(list) => {
                 let (s, e) = {
                     let borrowed = list.borrow();
@@ -4381,14 +4833,26 @@ impl VM {
                 Ok(Value::List(Rc::new(RefCell::new(sliced))))
             }
             Value::Str(text) => {
-                let chars: Vec<char> = text.chars().collect();
-                let (s, e) = resolve_bounds(chars.len() as i64)?;
+                let char_len = text.chars().count();
+                self.charge_work((char_len as u64) / 64 + 1)?;
+                let (s, e) = resolve_bounds(char_len as i64)?;
                 let sliced: String = if s < e {
-                    chars[s..e].iter().collect()
+                    let start_byte = text
+                        .char_indices()
+                        .nth(s)
+                        .map(|(b, _)| b)
+                        .unwrap_or(text.len());
+                    let end_byte = text
+                        .char_indices()
+                        .nth(e)
+                        .map(|(b, _)| b)
+                        .unwrap_or(text.len());
+                    let slice_bytes = end_byte.saturating_sub(start_byte);
+                    self.charge_alloc(slice_bytes)?;
+                    text[start_byte..end_byte].to_string()
                 } else {
                     String::new()
                 };
-                self.charge_alloc(sliced.len())?;
                 Ok(Value::from_str(sliced))
             }
             Value::Bytes(bytes) => {
@@ -4472,8 +4936,14 @@ impl VM {
         val: &Value,
         line: usize,
     ) -> Result<(), String> {
-        match other {
+        match &other {
             Value::StructInstance(inst) => {
+                if attr.starts_with("__") {
+                    return Err(format!(
+                        "[line {}] Cannot modify internal field '{}' on '{}'",
+                        line, attr, inst.def.name
+                    ));
+                }
                 let Some(&field_idx) = inst.def.field_index.get(attr) else {
                     return Err(format!(
                         "[line {}] Struct '{}' has no field '{}'",
@@ -4500,9 +4970,9 @@ impl VM {
         line: usize,
     ) -> Result<(i64, i64), String> {
         let iter_val = self.stack[iter_pos].clone();
-        let (normalized, start_i, end_i) = match iter_val {
-            Value::Str(ref s) => self.materialize_str_iter(s)?,
-            Value::Set(ref s) => self.materialize_set_iter(s)?,
+        let (normalized, start_i, end_i) = match &iter_val {
+            Value::Str(s) => self.materialize_str_iter(s)?,
+            Value::Set(s) => self.materialize_set_iter(s)?,
             Value::StructInstance(inst) => {
                 let Some(iter_fn) = inst.def.methods.get("iter").cloned() else {
                     return Err(format!(
@@ -4511,7 +4981,7 @@ impl VM {
                     ));
                 };
                 let ret = self
-                    .call_value(iter_fn, &[Value::StructInstance(inst)])
+                    .call_value(iter_fn, &[Value::StructInstance(Rc::clone(inst))])
                     .map_err(|e| format!("[line {}] {}", line, e))?;
                 match &ret {
                     Value::Range(r) => (Some(ret.clone()), r.start, r.end),
@@ -4605,12 +5075,12 @@ impl VM {
     fn execute_add(&mut self, line: usize) -> Result<(), String> {
         let b = self.stack.pop().unwrap();
         let a = self.stack.pop().unwrap();
-        let res = match (a, b) {
-            (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_add(y)),
+        let res = match (&a, &b) {
+            (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_add(*y)),
             (Value::Float(x), Value::Float(y)) => Value::Float(x + y),
-            (Value::Int(x), Value::Float(y)) => Value::Float((x as f64) + y),
-            (Value::Float(x), Value::Int(y)) => Value::Float(x + (y as f64)),
-            (Value::Str(mut x), Value::Str(y)) => {
+            (Value::Int(x), Value::Float(y)) => Value::Float((*x as f64) + y),
+            (Value::Float(x), Value::Int(y)) => Value::Float(x + (*y as f64)),
+            (Value::Str(x), Value::Str(y)) => {
                 let new_len = x.len().saturating_add(y.len());
                 if new_len > 64 * 1024 * 1024 {
                     return Err(format!(
@@ -4618,14 +5088,18 @@ impl VM {
                         line
                     ));
                 }
-                let alloc_cost = if Rc::strong_count(&x) == 1 {
-                    y.len()
+                let mut x_rc = Rc::clone(x);
+                let y_rc = Rc::clone(y);
+                drop(a);
+                drop(b);
+                let alloc_cost = if Rc::strong_count(&x_rc) == 1 {
+                    y_rc.len()
                 } else {
                     new_len
                 };
                 self.charge_alloc(alloc_cost)?;
-                Rc::make_mut(&mut x).push_str(&y);
-                Value::Str(x)
+                Rc::make_mut(&mut x_rc).push_str(&y_rc);
+                Value::Str(x_rc)
             }
             (Value::Bytes(x), Value::Bytes(y)) => {
                 let new_len = x.len().saturating_add(y.len());
@@ -4705,6 +5179,86 @@ impl VM {
             0,
             len as i64,
         ))
+    }
+
+    fn intersect_opt_vec<T: Clone + PartialEq>(
+        a: &Option<Vec<T>>,
+        b: &Option<Vec<T>>,
+    ) -> Option<Vec<T>> {
+        match (a, b) {
+            (None, _) | (_, None) => None,
+            (Some(va), Some(vb)) if va.is_empty() => Some(vb.clone()),
+            (Some(va), Some(vb)) if vb.is_empty() => Some(va.clone()),
+            (Some(va), Some(vb)) => {
+                let inter: Vec<T> = va
+                    .iter()
+                    .filter(|x| vb.contains(x))
+                    .cloned()
+                    .collect();
+                if inter.is_empty() {
+                    None
+                } else {
+                    Some(inter)
+                }
+            }
+        }
+    }
+
+    fn intersect_permissions(cur: &Permissions, cap: &Permissions) -> Permissions {
+        let min_opt = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+        Permissions {
+            allow_all: cur.allow_all && cap.allow_all,
+            allow_net: Self::intersect_opt_vec(&cur.allow_net, &cap.allow_net),
+            allow_read: Self::intersect_opt_vec(&cur.allow_read, &cap.allow_read),
+            allow_write: Self::intersect_opt_vec(&cur.allow_write, &cap.allow_write),
+            allow_env: Self::intersect_opt_vec(&cur.allow_env, &cap.allow_env),
+            allow_sys_args: cur.allow_sys_args && cap.allow_sys_args,
+            allow_clipboard: cur.allow_clipboard && cap.allow_clipboard,
+            allow_input: cur.allow_input && cap.allow_input,
+            allow_audio: cur.allow_audio && cap.allow_audio,
+            allow_exec: Self::intersect_opt_vec(&cur.allow_exec, &cap.allow_exec),
+            max_instructions: min_opt(cur.max_instructions, cap.max_instructions),
+            max_duration_ms: min_opt(cur.max_duration_ms, cap.max_duration_ms),
+            max_memory_bytes: min_opt(cur.max_memory_bytes, cap.max_memory_bytes),
+            max_io_bytes: min_opt(cur.max_io_bytes, cap.max_io_bytes),
+            restrict_read_to_explicit_roots: cur.restrict_read_to_explicit_roots
+                || cap.restrict_read_to_explicit_roots,
+            restrict_write_to_explicit_roots: cur.restrict_write_to_explicit_roots
+                || cap.restrict_write_to_explicit_roots,
+        }
+    }
+
+    fn push_closure_policy_if_needed(&mut self, closure: &Closure, frame_depth: usize) {
+        let Some(ref cap) = closure.captured_policy else {
+            return;
+        };
+        let prev_perms = self.permissions.clone();
+        let prev_sandboxed = self.sandboxed;
+        let next = Self::intersect_permissions(&prev_perms, cap);
+        let mut saved_instr_extra: Option<u64> = None;
+        if let Some(req) = next.max_instructions {
+            if self.instructions_left > req {
+                saved_instr_extra = Some(self.instructions_left - req);
+                self.instructions_left = req;
+            }
+        }
+        self.budget
+            .configure(next.max_memory_bytes, next.max_io_bytes);
+        self.permissions = next;
+        self.sandboxed = !self.permissions.allow_all;
+        self.cleanup_stack.push(CleanupEntry {
+            frame_depth,
+            scope_depth: 0,
+            kind: CleanupKind::Sandbox(SandboxSnapshot {
+                perms: prev_perms,
+                sandboxed: prev_sandboxed,
+                saved_instr_extra,
+            }),
+        });
     }
 
     fn restore_sandbox_snapshot(&mut self, snap: SandboxSnapshot) {
@@ -5050,7 +5604,7 @@ impl VM {
                     },
                     "timeout" => match v {
                         Value::Int(ms) if *ms > 0 => {
-                            let elapsed = self.run_start.elapsed().as_millis() as u64;
+                            let elapsed = self.current_clock_ms();
                             let desired = elapsed.saturating_add(*ms as u64);
                             next.max_duration_ms = Some(match prev_perms.max_duration_ms {
                                 Some(prev) => prev.min(desired),
@@ -5499,7 +6053,7 @@ impl VM {
             }
         };
         match name {
-            "subtract" => match (a, b) {
+            "subtract" => match (&a, &b) {
                 (Value::Vec2(x1, y1), Value::Vec2(x2, y2)) => Ok(Value::Vec2(x1 - x2, y1 - y2)),
                 (Value::Vec3(u), Value::Vec3(v)) => {
                     self.charge_alloc(16)?;
@@ -5618,7 +6172,7 @@ impl VM {
             _ => None,
         };
         if let Some(s) = s {
-            match a {
+            match &a {
                 Value::Vec2(x, y) => return Ok(Value::Vec2(x / s, y / s)),
                 Value::Vec3(v) => {
                     self.charge_alloc(16)?;
@@ -5653,7 +6207,7 @@ impl VM {
 
     #[cold]
     fn math_neg_op(&mut self, line: usize, a: Value) -> Result<Value, String> {
-        match a {
+        match &a {
             Value::Vec2(x, y) => Ok(Value::Vec2(-x, -y)),
             Value::Vec3(v) => {
                 self.charge_alloc(16)?;
@@ -5685,18 +6239,18 @@ impl VM {
     ) -> Result<(), String> {
         let b = self.stack.pop().unwrap();
         let a = self.stack.pop().unwrap();
-        let res = match (a, b) {
-            (Value::Int(x), Value::Int(y)) => Value::Bool(int_op(x, y)),
-            (Value::Float(x), Value::Float(y)) => Value::Bool(float_op(x, y)),
+        let res = match (&a, &b) {
+            (Value::Int(x), Value::Int(y)) => Value::Bool(int_op(*x, *y)),
+            (Value::Float(x), Value::Float(y)) => Value::Bool(float_op(*x, *y)),
             (Value::Int(x), Value::Float(y)) => {
-                Value::Bool(crate::value::cmp_int_float(x, y).is_some_and(ord_ok))
+                Value::Bool(crate::value::cmp_int_float(*x, *y).is_some_and(ord_ok))
             }
             (Value::Float(x), Value::Int(y)) => Value::Bool(
-                crate::value::cmp_int_float(y, x)
+                crate::value::cmp_int_float(*y, *x)
                     .map(|o| o.reverse())
                     .is_some_and(ord_ok),
             ),
-            (Value::Str(x), Value::Str(y)) => Value::Bool(str_op(&x, &y)),
+            (Value::Str(x), Value::Str(y)) => Value::Bool(str_op(x, y)),
             (l, r) => {
                 return Err(format!(
                     "[line {}] Cannot compare '{}' and '{}'",
@@ -5720,8 +6274,10 @@ impl VM {
                     try_handlers: Vec::new(),
                     cleanup_stack: Vec::new(),
                     open_upvalues: Vec::new(),
+                    reopen_upvalues: Vec::new(),
                     permissions: self.permissions.clone(),
                     sandboxed: self.sandboxed,
+                    instructions_left: self.instructions_left,
                     wait: TaskWait::Ready,
                     wake_value: None,
                     result: None,
@@ -5732,6 +6288,17 @@ impl VM {
 
     fn save_current_task_state(&mut self, wait: TaskWait) {
         self.ensure_main_task_slot();
+        let reopen: Vec<(usize, Rc<RefCell<UpvalueState>>)> = if matches!(wait, TaskWait::Done) {
+            Vec::new()
+        } else {
+            self.open_upvalues
+                .iter()
+                .filter_map(|uv| match &*uv.borrow() {
+                    UpvalueState::Open(idx) => Some((*idx, Rc::clone(uv))),
+                    UpvalueState::Closed(_) => None,
+                })
+                .collect()
+        };
         if !self.open_upvalues.is_empty() {
             self.close_upvalues_from(0);
         }
@@ -5743,14 +6310,17 @@ impl VM {
         let open_upvalues = std::mem::take(&mut self.open_upvalues);
         let perms = self.permissions.clone();
         let sandboxed = self.sandboxed;
+        let instructions_left = self.instructions_left;
         if let Some(t) = self.scheduler.tasks.get_mut(&cur_id) {
             t.stack = stack;
             t.frames = frames;
             t.try_handlers = try_handlers;
             t.cleanup_stack = cleanup_stack;
             t.open_upvalues = open_upvalues;
+            t.reopen_upvalues = reopen;
             t.permissions = perms;
             t.sandboxed = sandboxed;
+            t.instructions_left = instructions_left;
             t.wait = wait;
         }
     }
@@ -5766,8 +6336,25 @@ impl VM {
         self.try_handlers = std::mem::take(&mut t.try_handlers);
         self.cleanup_stack = std::mem::take(&mut t.cleanup_stack);
         self.open_upvalues = std::mem::take(&mut t.open_upvalues);
+        let reopen = std::mem::take(&mut t.reopen_upvalues);
+        for (slot_idx, uv) in reopen {
+            if slot_idx < self.stack.len() {
+                let mut st = uv.borrow_mut();
+                if let UpvalueState::Closed(v) = &*st {
+                    self.stack[slot_idx] = v.clone();
+                }
+                *st = UpvalueState::Open(slot_idx);
+                drop(st);
+                self.open_upvalues.push(uv);
+            }
+        }
         self.permissions = t.permissions.clone();
         self.sandboxed = t.sandboxed;
+        self.instructions_left = t.instructions_left;
+        self.budget.configure(
+            self.permissions.max_memory_bytes,
+            self.permissions.max_io_bytes,
+        );
         t.wait = TaskWait::Ready;
         self.scheduler.current_task_id = next_id;
         match t.wake_value.take() {
@@ -5797,6 +6384,7 @@ impl VM {
                 }
             }
             let Some(deadline) = earliest else {
+                self.fatal_error_active.set(true);
                 return Err("Deadlock: all tasks are blocked".to_string());
             };
             let now = self.current_clock_ms();
@@ -5807,6 +6395,7 @@ impl VM {
                     if let Some(limit_ms) = self.permissions.max_duration_ms {
                         if next > limit_ms {
                             *vt = limit_ms;
+                            self.fatal_error_active.set(true);
                             return Err(format!("Execution timeout ({} ms exceeded)", limit_ms));
                         }
                     }
@@ -5995,17 +6584,29 @@ impl VM {
                 MAX_GREEN_TASKS
             ));
         }
-        let Value::Closure(closure) = callee else {
+        let Value::Closure(ref closure_ref) = callee else {
             return Err(format!(
                 "task.spawn() expects a function/closure, got '{}'",
                 callee.type_name()
             ));
         };
+        let closure = Rc::clone(closure_ref);
         let (slots, (arg_mask, extra_arg_bits)) = self.build_closure_slots(&closure, args, None)?;
         self.ensure_main_task_slot();
-        let id = self.scheduler.next_task_id;
-        self.scheduler.next_task_id += 1;
+        let mut id = crate::modules::fs::next_secure_handle_id(&mut self.scheduler.next_task_id);
+        while id == 0 || self.scheduler.tasks.contains_key(&id) {
+            id = crate::modules::fs::next_secure_handle_id(&mut self.scheduler.next_task_id);
+        }
 
+        let mut task_perms = self.permissions.clone();
+        if let Some(ref cap) = closure.captured_policy {
+            task_perms = Self::intersect_permissions(&task_perms, cap);
+        }
+        let task_sandboxed = !task_perms.allow_all;
+        let task_instr_left = match task_perms.max_instructions {
+            Some(cap) => self.instructions_left.min(cap),
+            None => self.instructions_left,
+        };
         let mut stack = Vec::with_capacity(slots.len() + 1);
         stack.push(Value::Closure(closure.clone()));
         stack.extend(slots);
@@ -6026,8 +6627,10 @@ impl VM {
                 try_handlers: Vec::new(),
                 cleanup_stack: Vec::new(),
                 open_upvalues: Vec::new(),
-                permissions: self.permissions.clone(),
-                sandboxed: self.sandboxed,
+                reopen_upvalues: Vec::new(),
+                permissions: task_perms,
+                sandboxed: task_sandboxed,
+                instructions_left: task_instr_left,
                 wait: TaskWait::Ready,
                 wake_value: None,
                 result: None,
@@ -6091,6 +6694,11 @@ impl VM {
             Some(prev_limit.map_or(target_limit, |p| p.min(target_limit)));
         let res = self.call_value(callee, &[]);
         self.permissions.max_duration_ms = prev_limit;
+        if let Err(ref e) = res {
+            if e.contains("Execution timeout (") && self.check_timeout().is_ok() {
+                self.fatal_error_active.set(false);
+            }
+        }
         self.check_timeout()?;
 
         let mut map = new_dict_with_capacity(2);
@@ -6100,7 +6708,7 @@ impl VM {
                 map.insert("value".to_string(), v);
             }
             Err(e) => {
-                if Self::is_unrecoverable_error(&e) && !e.contains("Execution timeout (") {
+                if self.is_fatal_active() {
                     return Err(e);
                 }
                 map.insert("ok".to_string(), Value::Bool(false));
@@ -6117,13 +6725,21 @@ impl VM {
                 MAX_CHANNELS
             ));
         }
-        let id = self.scheduler.next_chan_id;
-        self.scheduler.next_chan_id += 1;
+        let prealloc = capacity.min(64);
+        self.charge_alloc(
+            prealloc
+                .saturating_mul(std::mem::size_of::<Value>())
+                .saturating_add(128),
+        )?;
+        let mut id = crate::modules::fs::next_secure_handle_id(&mut self.scheduler.next_chan_id);
+        while id == 0 || self.scheduler.channels.contains_key(&id) {
+            id = crate::modules::fs::next_secure_handle_id(&mut self.scheduler.next_chan_id);
+        }
         self.scheduler.channels.insert(
             id,
             ChannelState {
                 capacity,
-                queue: VecDeque::with_capacity(capacity.min(64)),
+                queue: VecDeque::with_capacity(prealloc),
                 closed: false,
                 send_waiters: VecDeque::new(),
                 recv_waiters: VecDeque::new(),
@@ -6212,15 +6828,13 @@ impl VM {
             return Ok(());
         }
         let has_room = {
-            let ch = self.scheduler.channels.get_mut(&ch_id).unwrap();
-            if ch.queue.len() < ch.capacity {
-                ch.queue.push_back(val.clone());
-                true
-            } else {
-                false
-            }
+            let ch = self.scheduler.channels.get(&ch_id).unwrap();
+            ch.queue.len() < ch.capacity
         };
         if has_room {
+            self.charge_alloc(std::mem::size_of::<Value>())?;
+            let ch = self.scheduler.channels.get_mut(&ch_id).unwrap();
+            ch.queue.push_back(val);
             return Ok(());
         }
         if self.execute_depth != 1 {
@@ -6243,8 +6857,13 @@ impl VM {
         if self.wake_one_receiver(ch_id, val.clone(), false) {
             return Ok(true);
         }
-        let ch = self.scheduler.channels.get_mut(&ch_id).unwrap();
-        if ch.queue.len() < ch.capacity {
+        let has_room = {
+            let ch = self.scheduler.channels.get(&ch_id).unwrap();
+            ch.queue.len() < ch.capacity
+        };
+        if has_room {
+            self.charge_alloc(std::mem::size_of::<Value>())?;
+            let ch = self.scheduler.channels.get_mut(&ch_id).unwrap();
             ch.queue.push_back(val);
             Ok(true)
         } else {
@@ -6384,6 +7003,28 @@ fn native_println(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     Ok(Value::Unit)
 }
 
+fn native_eprint(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            eprint!(" ");
+        }
+        eprint!("{}", vm.format_value_protocol(arg)?);
+    }
+    let _ = io::stderr().flush();
+    Ok(Value::Unit)
+}
+
+fn native_eprintln(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            eprint!(" ");
+        }
+        eprint!("{}", vm.format_value_protocol(arg)?);
+    }
+    eprintln!();
+    Ok(Value::Unit)
+}
+
 fn native_len(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.len() != 1 {
         return Err(format!("len() expects 1 argument, got {}", args.len()));
@@ -6394,6 +7035,7 @@ fn native_len(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         Value::List(l) => Ok(Value::Int(l.borrow().len() as i64)),
         Value::Dict(d) => Ok(Value::Int(d.borrow().len() as i64)),
         Value::Set(s) => Ok(Value::Int(s.borrow().items.len() as i64)),
+        Value::Buffer(b) => Ok(Value::Int(b.borrow().len as i64)),
         Value::Range(r) => {
             let len = if r.end > r.start {
                 (r.end as i128) - (r.start as i128)
@@ -6778,31 +7420,43 @@ fn native_sort(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     };
     let item_count = list.borrow().len();
     vm.charge_alloc(item_count.saturating_mul(std::mem::size_of::<Value>()))?;
-    vm.charge_work((item_count / 16).max(1) as u64)?;
+    let log2 = (usize::BITS - item_count.max(1).leading_zeros()) as u64;
+    vm.charge_work(((item_count as u64).saturating_mul(log2) / 32).max(1))?;
     let mut items = list.borrow().clone();
-    let mut err: Option<String> = None;
-    let mut cmp_count = 0usize;
-    items.sort_by(|a, b| {
-        if err.is_some() {
-            return std::cmp::Ordering::Equal;
+    if items.len() > 1 {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SortKind {
+            Num,
+            Str,
+            Bool,
         }
-        cmp_count += 1;
-        if (cmp_count & 4095) == 0 {
-            if let Err(e) = vm.check_timeout() {
-                err = Some(e);
-                return std::cmp::Ordering::Equal;
+        let kind_of = |v: &Value| -> Result<SortKind, String> {
+            match v {
+                Value::Int(_) => Ok(SortKind::Num),
+                Value::Float(f) if !f.is_nan() => Ok(SortKind::Num),
+                Value::Float(_) => Err("sort() cannot compare NaN floats".to_string()),
+                Value::Str(_) => Ok(SortKind::Str),
+                Value::Bool(_) => Ok(SortKind::Bool),
+                other => Err(format!("sort() cannot compare '{}'", other.type_name())),
+            }
+        };
+        let first_kind = kind_of(&items[0])?;
+        for (i, item) in items.iter().enumerate().skip(1) {
+            if (i & 4095) == 0 {
+                vm.check_timeout()?;
+            }
+            let k = kind_of(item)?;
+            if k != first_kind {
+                return Err(format!(
+                    "sort() cannot compare '{}' and '{}'",
+                    items[0].type_name(),
+                    item.type_name()
+                ));
             }
         }
-        match compare_order_values(a, b, "sort") {
-            Ok(ord) => ord,
-            Err(e) => {
-                err = Some(e);
-                std::cmp::Ordering::Equal
-            }
-        }
-    });
-    if let Some(e) = err {
-        return Err(e);
+        items.sort_by(|a, b| {
+            compare_order_values(a, b, "sort").unwrap_or(std::cmp::Ordering::Equal)
+        });
     }
     Ok(Value::List(Rc::new(RefCell::new(items))))
 }
@@ -6858,22 +7512,106 @@ fn native_has(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     }
     match (&args[0], &args[1]) {
         (Value::Dict(d), Value::Str(k)) => Ok(Value::Bool(d.borrow().contains_key(k.as_str()))),
-        _ => Err("has() expects (dict, string_key)".to_string()),
+        (Value::Set(s), item) => Ok(Value::Bool(s.borrow().contains(item))),
+        _ => Err("has() expects (dict, string_key) or (set, item)".to_string()),
     }
 }
 
-fn native_read_line(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn native_read_line(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    use std::io::{BufRead, Read};
     if !args.is_empty() {
         return Err(format!(
             "read_line() expects 0 arguments, got {}",
             args.len()
         ));
     }
-    let mut input = String::new();
-    io::stdin()
-        .read_line(&mut input)
+    const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+    let stdin = io::stdin();
+    let mut handle = stdin.lock().take((MAX_LINE_BYTES + 1) as u64);
+    let mut buf = Vec::new();
+    handle
+        .read_until(b'\n', &mut buf)
         .map_err(|e| format!("Failed to read line: {}", e))?;
+    if buf.len() > MAX_LINE_BYTES {
+        return Err("read_line(): line exceeds 16 MiB limit".to_string());
+    }
+    vm.charge_io(buf.len())?;
+    vm.charge_alloc(buf.len())?;
+    let input = String::from_utf8_lossy(&buf);
     Ok(Value::from_str(input.trim_end_matches(&['\r', '\n'][..])))
+}
+
+fn native_read_line_opt(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    use std::io::{BufRead, Read};
+    if !args.is_empty() {
+        return Err(format!(
+            "read_line_opt() expects 0 arguments, got {}",
+            args.len()
+        ));
+    }
+    const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+    let stdin = io::stdin();
+    let mut handle = stdin.lock().take((MAX_LINE_BYTES + 1) as u64);
+    let mut buf = Vec::new();
+    let n = handle
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| format!("Failed to read line: {}", e))?;
+    if n == 0 {
+        return Ok(Value::Unit);
+    }
+    if buf.len() > MAX_LINE_BYTES {
+        return Err("read_line_opt(): line exceeds 16 MiB limit".to_string());
+    }
+    vm.charge_io(buf.len())?;
+    vm.charge_alloc(buf.len())?;
+    let input = String::from_utf8_lossy(&buf);
+    Ok(Value::from_str(input.trim_end_matches(&['\r', '\n'][..])))
+}
+
+fn native_stdin_read_all(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    use std::io::Read;
+    if !args.is_empty() {
+        return Err(format!(
+            "stdin_read_all() expects 0 arguments, got {}",
+            args.len()
+        ));
+    }
+    const MAX_STDIN_BYTES: usize = 16 * 1024 * 1024;
+    let stdin = io::stdin();
+    let mut handle = stdin.lock().take((MAX_STDIN_BYTES + 1) as u64);
+    let mut buf = Vec::new();
+    handle
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read stdin: {}", e))?;
+    if buf.len() > MAX_STDIN_BYTES {
+        return Err("stdin_read_all(): input exceeds 16 MiB limit".to_string());
+    }
+    vm.charge_io(buf.len())?;
+    vm.charge_alloc(buf.len())?;
+    Ok(Value::from_str(String::from_utf8_lossy(&buf)))
+}
+
+fn native_stdin_read_bytes(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    use std::io::Read;
+    if !args.is_empty() {
+        return Err(format!(
+            "stdin_read_bytes() expects 0 arguments, got {}",
+            args.len()
+        ));
+    }
+    const MAX_STDIN_BYTES: usize = 16 * 1024 * 1024;
+    let stdin = io::stdin();
+    let mut handle = stdin.lock().take((MAX_STDIN_BYTES + 1) as u64);
+    let mut buf = Vec::new();
+    handle
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read stdin: {}", e))?;
+    if buf.len() > MAX_STDIN_BYTES {
+        return Err("stdin_read_bytes(): input exceeds 16 MiB limit".to_string());
+    }
+    vm.charge_io(buf.len())?;
+    vm.charge_alloc(buf.len())?;
+    Ok(Value::Bytes(Rc::new(buf)))
 }
 
 fn native_clock(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -7407,7 +8145,7 @@ pub(crate) fn native_flat_map(vm: &mut VM, args: &[Value]) -> Result<Value, Stri
             vm.check_timeout()?;
         }
         let res = vm.call_value(func.clone(), &[item])?;
-        match res {
+        match &res {
             Value::List(l) => {
                 let inner = l.borrow();
                 if out.len().saturating_add(inner.len()) > 1_000_000 {
@@ -7429,20 +8167,19 @@ pub(crate) fn native_flat_map(vm: &mut VM, args: &[Value]) -> Result<Value, Stri
                 )?;
                 out.extend(inner.items.iter().cloned());
             }
-            Value::Range(r) => {
-                let rv = Value::Range(r);
-                let sub = collect_iterable(vm, &rv, "flat_map")?;
+            Value::Range(_) => {
+                let sub = collect_iterable(vm, &res, "flat_map")?;
                 if out.len().saturating_add(sub.len()) > 1_000_000 {
                     return Err("flat_map() output exceeds 1,000,000 elements limit".to_string());
                 }
                 out.extend(sub);
             }
-            other => {
+            _ => {
                 if out.len() >= 1_000_000 {
                     return Err("flat_map() output exceeds 1,000,000 elements limit".to_string());
                 }
                 vm.charge_alloc(std::mem::size_of::<Value>())?;
-                out.push(other);
+                out.push(res);
             }
         }
     }
@@ -7700,7 +8437,7 @@ fn native_check_needs(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     };
     let caps = caps_rc.borrow().clone();
     for entry in caps {
-        let Value::List(pair_rc) = entry else {
+        let Value::List(ref pair_rc) = entry else {
             continue;
         };
         let pair = pair_rc.borrow();
@@ -7902,7 +8639,7 @@ fn native_run_spec(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             Ok(Value::Bool(true))
         }
         Err(e) => {
-            if VM::is_unrecoverable_error(&e) {
+            if vm.is_fatal_active() {
                 return Err(e);
             }
             vm.spec_results.push((name, Err(e)));
@@ -7946,28 +8683,25 @@ fn native_flatten(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         if (i & 1023) == 0 {
             vm.check_timeout()?;
         }
-        match item {
+        match &item {
             Value::List(inner) => {
-                let b = inner.borrow();
-                if out.len().saturating_add(b.len()) > 10_000_000 {
+                let add_len = inner.borrow().len();
+                if out.len().saturating_add(add_len) > 10_000_000 {
                     return Err(
                         "flatten() list size exceeds maximum limit of 10,000,000".to_string()
                     );
                 }
-                let add_len = b.len();
-                let cloned = b.clone();
-                drop(b);
                 vm.charge_alloc(add_len.saturating_mul(std::mem::size_of::<Value>()))?;
-                out.extend(cloned);
+                out.extend(inner.borrow().iter().cloned());
             }
-            other => {
+            _ => {
                 if out.len() >= 10_000_000 {
                     return Err(
                         "flatten() list size exceeds maximum limit of 10,000,000".to_string()
                     );
                 }
                 vm.charge_alloc(std::mem::size_of::<Value>())?;
-                out.push(other);
+                out.push(item);
             }
         }
     }
@@ -8124,7 +8858,14 @@ fn resolve_builtin_method(
             "pad_end" => Some(("str.pad_end", modules::strings::str_pad_end)),
             "slice" => Some(("str.slice", modules::strings::str_slice)),
             "len" => Some(("str.len", native_len)),
-            "to_bytes" => Some(("str.to_bytes", native_bytes)),
+            "is_empty" => Some(("str.is_empty", native_is_empty)),
+            "reverse" => Some(("str.reverse", native_reverse)),
+            "byte_len" => Some(("str.byte_len", method_str_byte_len)),
+            "to_int" => Some(("str.to_int", native_int)),
+            "to_float" => Some(("str.to_float", native_float)),
+            "try_int" => Some(("str.try_int", native_try_int)),
+            "try_float" => Some(("str.try_float", native_try_float)),
+            "to_bytes" | "encode_utf8" => Some(("str.encode_utf8", native_bytes)),
             "chars" => Some(("str.chars", method_str_chars)),
             _ => None,
         },
@@ -8132,6 +8873,9 @@ fn resolve_builtin_method(
             "push" => Some(("list.push", native_push)),
             "pop" => Some(("list.pop", native_pop)),
             "len" => Some(("list.len", native_len)),
+            "is_empty" => Some(("list.is_empty", native_is_empty)),
+            "first" => Some(("list.first", native_first)),
+            "last" => Some(("list.last", native_last)),
             "remove" => Some(("list.remove", native_remove)),
             "clear" => Some(("list.clear", method_list_clear)),
             "contains" | "has" => Some(("list.contains", method_list_contains)),
@@ -8146,6 +8890,13 @@ fn resolve_builtin_method(
             "any" => Some(("list.any", native_any)),
             "all" => Some(("list.all", native_all)),
             "find" => Some(("list.find", native_find)),
+            "find_index" => Some(("list.find_index", native_find_index)),
+            "count" => Some(("list.count", native_count)),
+            "enumerate" => Some(("list.enumerate", native_enumerate)),
+            "flat_map" => Some(("list.flat_map", native_flat_map)),
+            "partition" => Some(("list.partition", native_partition)),
+            "take_while" => Some(("list.take_while", native_take_while)),
+            "drop_while" => Some(("list.drop_while", native_drop_while)),
             "sum" => Some(("list.sum", native_sum)),
             "chunk" => Some(("list.chunk", native_chunk)),
             "take" => Some(("list.take", native_take)),
@@ -8157,6 +8908,7 @@ fn resolve_builtin_method(
             "remove" => Some(("set.remove", method_set_remove)),
             "has" | "contains" => Some(("set.has", method_set_has)),
             "len" => Some(("set.len", native_len)),
+            "is_empty" => Some(("set.is_empty", native_is_empty)),
             "clear" => Some(("set.clear", method_set_clear)),
             "to_list" => Some(("set.to_list", method_set_to_list)),
             "union" => Some(("set.union", method_set_union)),
@@ -8166,8 +8918,11 @@ fn resolve_builtin_method(
         },
         Value::Bytes(_) => match attr {
             "len" => Some(("bytes.len", native_len)),
+            "is_empty" => Some(("bytes.is_empty", native_is_empty)),
             "to_list" => Some(("bytes.to_list", method_bytes_to_list)),
-            "to_utf8" => Some(("bytes.to_utf8", method_bytes_to_utf8)),
+            "to_utf8" | "decode_utf8" => Some(("bytes.decode_utf8", method_bytes_to_utf8)),
+            "decode_utf8_lossy" => Some(("bytes.decode_utf8_lossy", method_bytes_decode_utf8_lossy)),
+            "to_hex" => Some(("bytes.to_hex", method_bytes_to_hex)),
             _ => None,
         },
         Value::Dict(_) => match attr {
@@ -8178,6 +8933,33 @@ fn resolve_builtin_method(
             "get" => Some(("dict.get", native_get)),
             "remove" => Some(("dict.remove", native_remove)),
             "len" => Some(("dict.len", native_len)),
+            "is_empty" => Some(("dict.is_empty", native_is_empty)),
+            "clear" => Some(("dict.clear", method_dict_clear)),
+            "merge" => Some(("dict.merge", method_dict_merge)),
+            _ => None,
+        },
+        Value::Range(_) => match attr {
+            "len" => Some(("range.len", native_len)),
+            "is_empty" => Some(("range.is_empty", native_is_empty)),
+            "to_list" => Some(("range.to_list", method_range_to_list)),
+            "contains" | "has" => Some(("range.contains", method_range_contains)),
+            _ => None,
+        },
+        Value::Buffer(_) => match attr {
+            "len" => Some(("buffer.len", native_len)),
+            "is_empty" => Some(("buffer.is_empty", native_is_empty)),
+            "byte_len" => Some(("buffer.byte_len", method_buffer_byte_len)),
+            "elem_type" => Some(("buffer.elem_type", method_buffer_elem_type)),
+            _ => None,
+        },
+        Value::Image(_) => match attr {
+            "width" => Some(("image.width", method_image_width)),
+            "height" => Some(("image.height", method_image_height)),
+            "format" => Some(("image.format", method_image_format)),
+            "has_alpha" => Some(("image.has_alpha", method_image_has_alpha)),
+            "is_animated" => Some(("image.is_animated", method_image_is_animated)),
+            "frames" => Some(("image.frames", method_image_frames)),
+            "digest" => Some(("image.digest", method_image_digest)),
             _ => None,
         },
         Value::Sound(_) => match attr {
@@ -8386,4 +9168,192 @@ fn method_struct_to_dict(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("struct.to_dict() expects 0 arguments".to_string());
     }
     native_dict(vm, args)
+}
+
+fn method_str_byte_len(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("str.byte_len() expects 0 arguments".to_string());
+    }
+    let Value::Str(s) = &args[0] else {
+        return Err("str.byte_len() expects a string".to_string());
+    };
+    Ok(Value::Int(s.len() as i64))
+}
+
+fn method_bytes_decode_utf8_lossy(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("bytes.decode_utf8_lossy() expects 0 arguments".to_string());
+    }
+    let Value::Bytes(b) = &args[0] else {
+        return Err("bytes.decode_utf8_lossy() expects bytes".to_string());
+    };
+    vm.charge_work((b.len() / 64).max(1) as u64)?;
+    let s = String::from_utf8_lossy(b).into_owned();
+    vm.charge_alloc(s.len())?;
+    Ok(Value::from_str(s))
+}
+
+fn method_bytes_to_hex(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("bytes.to_hex() expects 0 arguments".to_string());
+    }
+    let Value::Bytes(b) = &args[0] else {
+        return Err("bytes.to_hex() expects bytes".to_string());
+    };
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let out_len = b.len().saturating_mul(2);
+    vm.charge_alloc(out_len)?;
+    vm.charge_work((b.len() / 64).max(1) as u64)?;
+    let mut out = String::with_capacity(out_len);
+    for &byte in b.iter() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(Value::from_str(out))
+}
+
+fn method_dict_clear(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("dict.clear() expects 0 arguments".to_string());
+    }
+    let Value::Dict(d) = &args[0] else {
+        return Err("dict.clear() expects a dict".to_string());
+    };
+    d.borrow_mut().clear();
+    Ok(Value::Unit)
+}
+
+fn method_dict_merge(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err("dict.merge() expects 1 dict argument".to_string());
+    }
+    let Value::Dict(a) = &args[0] else {
+        return Err("dict.merge() expects a dict receiver".to_string());
+    };
+    let Value::Dict(b) = &args[1] else {
+        return Err(format!(
+            "dict.merge() expects a dict argument, got '{}'",
+            args[1].type_name()
+        ));
+    };
+    let est = a.borrow().len().saturating_add(b.borrow().len());
+    vm.charge_alloc(est.saturating_mul(64).max(32))?;
+    let mut out = a.borrow().clone();
+    for (k, v) in b.borrow().iter() {
+        out.insert(k.clone(), v.clone());
+    }
+    Ok(Value::dict(out))
+}
+
+fn method_range_to_list(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("range.to_list() expects 0 arguments".to_string());
+    }
+    let items = collect_iterable(vm, &args[0], "range.to_list")?;
+    Ok(Value::List(Rc::new(RefCell::new(items))))
+}
+
+fn method_range_contains(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err("range.contains() expects 1 integer argument".to_string());
+    }
+    let Value::Range(r) = &args[0] else {
+        return Err("range.contains() expects a range".to_string());
+    };
+    match &args[1] {
+        Value::Int(n) => Ok(Value::Bool(*n >= r.start && *n < r.end)),
+        _ => Ok(Value::Bool(false)),
+    }
+}
+
+fn method_buffer_byte_len(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("buffer.byte_len() expects 0 arguments".to_string());
+    }
+    let Value::Buffer(b) = &args[0] else {
+        return Err("buffer.byte_len() expects a buffer".to_string());
+    };
+    Ok(Value::Int(b.borrow().byte_len() as i64))
+}
+
+fn method_buffer_elem_type(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("buffer.elem_type() expects 0 arguments".to_string());
+    }
+    let Value::Buffer(b) = &args[0] else {
+        return Err("buffer.elem_type() expects a buffer".to_string());
+    };
+    Ok(Value::from_str(b.borrow().elem.name()))
+}
+
+fn method_image_width(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("image.width() expects 0 arguments".to_string());
+    }
+    let Value::Image(img) = &args[0] else {
+        return Err("image.width() expects an image".to_string());
+    };
+    Ok(Value::Int(img.width as i64))
+}
+
+fn method_image_height(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("image.height() expects 0 arguments".to_string());
+    }
+    let Value::Image(img) = &args[0] else {
+        return Err("image.height() expects an image".to_string());
+    };
+    Ok(Value::Int(img.height as i64))
+}
+
+fn method_image_format(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("image.format() expects 0 arguments".to_string());
+    }
+    let Value::Image(img) = &args[0] else {
+        return Err("image.format() expects an image".to_string());
+    };
+    Ok(Value::from_str(img.format.name()))
+}
+
+fn method_image_has_alpha(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("image.has_alpha() expects 0 arguments".to_string());
+    }
+    let Value::Image(img) = &args[0] else {
+        return Err("image.has_alpha() expects an image".to_string());
+    };
+    Ok(Value::Bool(img.has_alpha))
+}
+
+fn method_image_is_animated(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("image.is_animated() expects 0 arguments".to_string());
+    }
+    let Value::Image(img) = &args[0] else {
+        return Err("image.is_animated() expects an image".to_string());
+    };
+    let frames = img.frames.as_ref().map(|f| f.len()).unwrap_or(1);
+    Ok(Value::Bool(frames > 1))
+}
+
+fn method_image_frames(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("image.frames() expects 0 arguments".to_string());
+    }
+    let Value::Image(img) = &args[0] else {
+        return Err("image.frames() expects an image".to_string());
+    };
+    let frames = img.frames.as_ref().map(|f| f.len()).unwrap_or(1);
+    Ok(Value::Int(frames as i64))
+}
+
+fn method_image_digest(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err("image.digest() expects 0 arguments".to_string());
+    }
+    let Value::Image(img) = &args[0] else {
+        return Err("image.digest() expects an image".to_string());
+    };
+    Ok(Value::from_str(img.digest.to_hex()))
 }

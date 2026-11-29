@@ -163,14 +163,14 @@ fn as_deque(v: &Value, ctx: &str) -> Result<(Rc<RefCell<Vec<Value>>>, Option<usi
         return Err(format!("{} expects Deque receiver", ctx));
     };
     let f = inst.fields.borrow();
-    let Value::List(list) = f[0].clone() else {
+    let Value::List(ref list) = f[0] else {
         return Err(format!("{} invalid Deque state", ctx));
     };
     let maxlen = match f[1] {
         Value::Int(m) if m >= 0 => Some(m as usize),
         _ => None,
     };
-    Ok((list, maxlen))
+    Ok((Rc::clone(list), maxlen))
 }
 
 fn deque_push_back(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -314,13 +314,14 @@ fn as_counter(v: &Value, ctx: &str) -> Result<Rc<RefCell<DictMap>>, String> {
     let Value::StructInstance(inst) = v else {
         return Err(format!("{} expects Counter receiver", ctx));
     };
-    let Value::Dict(d) = inst.fields.borrow()[0].clone() else {
+    let f = inst.fields.borrow();
+    let Value::Dict(ref d) = f[0] else {
         return Err(format!("{} invalid Counter state", ctx));
     };
-    Ok(d)
+    Ok(Rc::clone(d))
 }
 
-fn counter_add(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn counter_add(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.len() < 2 || args.len() > 3 {
         return Err("Counter.add() expects (key, delta=1)".to_string());
     }
@@ -334,6 +335,9 @@ fn counter_add(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     };
     let d_rc = as_counter(&args[0], "Counter.add")?;
     let key = args[1].to_string();
+    if !d_rc.borrow().contains_key(&key) {
+        vm.charge_alloc(key.len().saturating_add(64))?;
+    }
     let mut d = d_rc.borrow_mut();
     let cur = match d.get(&key) {
         Some(Value::Int(n)) => *n,
@@ -485,10 +489,10 @@ fn pq_push(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             _ => 1,
         };
         f[1] = Value::Int(next_seq);
-        let Value::List(l) = f[0].clone() else {
+        let Value::List(ref l) = f[0] else {
             return Err("Invalid PriorityQueue state".to_string());
         };
-        (l, next_seq)
+        (Rc::clone(l), next_seq)
     };
     let entry = Value::List(Rc::new(RefCell::new(vec![
         args[1].clone(),
@@ -517,34 +521,44 @@ fn pq_pop(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let Value::StructInstance(inst) = &args[0] else {
         return Err("PriorityQueue.pop() invalid receiver".to_string());
     };
-    let Value::List(heap_rc) = inst.fields.borrow()[0].clone() else {
-        return Err("Invalid PriorityQueue state".to_string());
+    let heap_rc = {
+        let f = inst.fields.borrow();
+        let Value::List(ref l) = f[0] else {
+            return Err("Invalid PriorityQueue state".to_string());
+        };
+        Rc::clone(l)
     };
-    let mut heap = heap_rc.borrow_mut();
-    if heap.is_empty() {
-        return Ok(Value::Unit);
-    }
-    let top = heap.swap_remove(0);
-    let mut idx = 0usize;
-    let n = heap.len();
-    loop {
-        let left = idx * 2 + 1;
-        let right = left + 1;
-        let mut smallest = idx;
-        if left < n && pq_entry_key(&heap[left]) < pq_entry_key(&heap[smallest]) {
-            smallest = left;
+    let top = {
+        let mut heap = heap_rc.borrow_mut();
+        if heap.is_empty() {
+            return Ok(Value::Unit);
         }
-        if right < n && pq_entry_key(&heap[right]) < pq_entry_key(&heap[smallest]) {
-            smallest = right;
+        let top = heap.swap_remove(0);
+        let mut idx = 0usize;
+        let n = heap.len();
+        loop {
+            let left = idx * 2 + 1;
+            let right = left + 1;
+            let mut smallest = idx;
+            if left < n && pq_entry_key(&heap[left]) < pq_entry_key(&heap[smallest]) {
+                smallest = left;
+            }
+            if right < n && pq_entry_key(&heap[right]) < pq_entry_key(&heap[smallest]) {
+                smallest = right;
+            }
+            if smallest == idx {
+                break;
+            }
+            heap.swap(idx, smallest);
+            idx = smallest;
         }
-        if smallest == idx {
-            break;
-        }
-        heap.swap(idx, smallest);
-        idx = smallest;
-    }
-    if let Value::List(entry_rc) = top {
-        let val = entry_rc.borrow().get(2).cloned().unwrap_or(Value::Unit);
+        top
+    };
+    if let Value::List(ref entry_rc) = top {
+        let b = entry_rc
+            .try_borrow()
+            .map_err(|_| "PriorityQueue entry is currently borrowed".to_string())?;
+        let val = b.get(2).cloned().unwrap_or(Value::Unit);
         return Ok(val);
     }
     Ok(Value::Unit)
@@ -557,8 +571,12 @@ fn pq_peek(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let Value::StructInstance(inst) = &args[0] else {
         return Err("PriorityQueue.peek() invalid receiver".to_string());
     };
-    let Value::List(heap_rc) = inst.fields.borrow()[0].clone() else {
-        return Err("Invalid PriorityQueue state".to_string());
+    let heap_rc = {
+        let f = inst.fields.borrow();
+        let Value::List(ref l) = f[0] else {
+            return Err("Invalid PriorityQueue state".to_string());
+        };
+        Rc::clone(l)
     };
     let heap = heap_rc.borrow();
     if let Some(Value::List(entry_rc)) = heap.first() {
@@ -578,8 +596,12 @@ fn pq_len(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let Value::StructInstance(inst) = &args[0] else {
         return Err("PriorityQueue.len() invalid receiver".to_string());
     };
-    let Value::List(heap_rc) = inst.fields.borrow()[0].clone() else {
-        return Err("Invalid PriorityQueue state".to_string());
+    let heap_rc = {
+        let f = inst.fields.borrow();
+        let Value::List(ref l) = f[0] else {
+            return Err("Invalid PriorityQueue state".to_string());
+        };
+        Rc::clone(l)
     };
     let len = heap_rc.borrow().len() as i64;
     Ok(Value::Int(len))

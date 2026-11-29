@@ -292,9 +292,14 @@ mod win32_waveout {
         pub fn pump_available(&mut self, mut fill: impl FnMut(&mut [i16])) -> Result<bool, String> {
             let mut wrote_any = false;
             for i in 0..self.headers.len() {
-                if (self.headers[i].dw_flags & WHDR_DONE) != 0 {
+                let flags = unsafe { std::ptr::read_volatile(&self.headers[i].dw_flags) };
+                if (flags & WHDR_DONE) != 0 {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
                     fill(&mut self.buffers[i]);
-                    self.headers[i].dw_flags &= !WHDR_DONE;
+                    unsafe {
+                        std::ptr::write_volatile(&mut self.headers[i].dw_flags, flags & !WHDR_DONE);
+                    }
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                     let wr = unsafe {
                         waveOutWrite(
                             self.hwo,
@@ -320,16 +325,39 @@ mod win32_waveout {
 
     impl Drop for WaveOutDevice {
         fn drop(&mut self) {
+            const WAVERR_STILLPLAYING: u32 = 33;
             unsafe {
-                waveOutReset(self.hwo);
-                for hdr in &mut self.headers {
-                    waveOutUnprepareHeader(
-                        self.hwo,
-                        hdr,
-                        std::mem::size_of::<WAVEHDR>() as u32,
-                    );
+                let _ = waveOutReset(self.hwo);
+                for _ in 0..20 {
+                    let all_done = self.headers.iter().all(|h| {
+                        (std::ptr::read_volatile(&h.dw_flags) & WHDR_DONE) != 0
+                    });
+                    if all_done {
+                        break;
+                    }
+                    WaitForSingleObject(self.event, 25);
                 }
-                waveOutClose(self.hwo);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                for hdr in &mut self.headers {
+                    for _ in 0..10 {
+                        let rc = waveOutUnprepareHeader(
+                            self.hwo,
+                            hdr,
+                            std::mem::size_of::<WAVEHDR>() as u32,
+                        );
+                        if rc != WAVERR_STILLPLAYING {
+                            break;
+                        }
+                        WaitForSingleObject(self.event, 20);
+                    }
+                }
+                for _ in 0..10 {
+                    let rc = waveOutClose(self.hwo);
+                    if rc != WAVERR_STILLPLAYING {
+                        break;
+                    }
+                    WaitForSingleObject(self.event, 20);
+                }
                 CloseHandle(self.event);
             }
         }
@@ -338,19 +366,23 @@ mod win32_waveout {
 
 #[cfg(target_os = "linux")]
 mod linux_alsa {
-    use std::ffi::{c_char, c_int, c_uint, c_void};
+    use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
     use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::platform::dl::DynLib;
 
     const SND_PCM_STREAM_PLAYBACK: c_int = 0;
+    const SND_PCM_NONBLOCK: c_int = 1;
     const SND_PCM_FORMAT_S16_LE: c_int = 2;
     const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
+    const EAGAIN_NEG: c_long = -11;
 
     type FnOpen = unsafe extern "C" fn(*mut *mut c_void, *const c_char, c_int, c_int) -> c_int;
     type FnSetParams =
         unsafe extern "C" fn(*mut c_void, c_int, c_int, c_uint, c_uint, c_int, c_uint) -> c_int;
-    type FnWritei = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> isize;
+    type FnWritei = unsafe extern "C" fn(*mut c_void, *const c_void, c_ulong) -> c_long;
+    type FnWait = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
     type FnRecover = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
     type FnDrop = unsafe extern "C" fn(*mut c_void) -> c_int;
     type FnClose = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -359,6 +391,7 @@ mod linux_alsa {
         _lib: DynLib,
         pcm: *mut c_void,
         writei: FnWritei,
+        wait_fn: Option<FnWait>,
         recover: FnRecover,
         drop_fn: FnDrop,
         close_fn: FnClose,
@@ -373,6 +406,7 @@ mod linux_alsa {
             let p_open = lib.sym("snd_pcm_open")?;
             let p_set = lib.sym("snd_pcm_set_params")?;
             let p_writei = lib.sym("snd_pcm_writei")?;
+            let p_wait = lib.sym("snd_pcm_wait").ok();
             let p_rec = lib.sym("snd_pcm_recover")?;
             let p_drop = lib.sym("snd_pcm_drop")?;
             let p_close = lib.sym("snd_pcm_close")?;
@@ -380,6 +414,7 @@ mod linux_alsa {
             let open_fn: FnOpen = unsafe { std::mem::transmute(p_open) };
             let set_fn: FnSetParams = unsafe { std::mem::transmute(p_set) };
             let writei: FnWritei = unsafe { std::mem::transmute(p_writei) };
+            let wait_fn: Option<FnWait> = p_wait.map(|p| unsafe { std::mem::transmute(p) });
             let recover: FnRecover = unsafe { std::mem::transmute(p_rec) };
             let drop_fn: FnDrop = unsafe { std::mem::transmute(p_drop) };
             let close_fn: FnClose = unsafe { std::mem::transmute(p_close) };
@@ -390,7 +425,7 @@ mod linux_alsa {
                     &mut pcm,
                     b"default\0".as_ptr() as *const c_char,
                     SND_PCM_STREAM_PLAYBACK,
-                    0,
+                    SND_PCM_NONBLOCK,
                 )
             };
             if rc < 0 || pcm.is_null() {
@@ -423,19 +458,30 @@ mod linux_alsa {
                 _lib: lib,
                 pcm,
                 writei,
+                wait_fn,
                 recover,
                 drop_fn,
                 close_fn,
             })
         }
 
-        pub fn write_s16(&self, samples: &[i16]) -> Result<(), String> {
+        pub fn write_s16(&self, samples: &[i16], stop_flag: &AtomicBool) -> Result<(), String> {
             let mut offset = 0usize;
             let total_frames = samples.len() / 2;
             while offset < total_frames {
+                if stop_flag.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 let ptr = unsafe { samples.as_ptr().add(offset * 2) as *const c_void };
-                let written = unsafe { (self.writei)(self.pcm, ptr, total_frames - offset) };
-                if written < 0 {
+                let written =
+                    unsafe { (self.writei)(self.pcm, ptr, (total_frames - offset) as c_ulong) };
+                if written == EAGAIN_NEG {
+                    if let Some(wait) = self.wait_fn {
+                        let _ = unsafe { wait(self.pcm, 15) };
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                } else if written < 0 {
                     let rec = unsafe { (self.recover)(self.pcm, written as c_int, 1) };
                     if rec < 0 {
                         return Err(format!("ALSA snd_pcm_writei error {}", written));
@@ -499,6 +545,8 @@ fn spawn_engine_thread(
         let mut device = dev;
         let mut cmd_batch: Vec<MixerCommand> = Vec::with_capacity(64);
         let mut f_buf = vec![0.0f32; QUANTUM * 2];
+        #[cfg(target_os = "linux")]
+        let mut alsa_out_s16 = vec![0i16; QUANTUM * 2];
 
         loop {
             if stop_flag.load(Ordering::Acquire) {
@@ -566,7 +614,6 @@ fn spawn_engine_thread(
                 }
                 #[cfg(target_os = "linux")]
                 DeviceHandle::Alsa(alsa) => {
-                    let mut out_s16 = vec![0i16; QUANTUM * 2];
                     if let Ok(mut mx) = mixer.lock() {
                         let ur = mx.render_quantum(&mut f_buf);
                         if ur > 0 {
@@ -575,8 +622,8 @@ fn spawn_engine_thread(
                     } else {
                         break;
                     }
-                    f32_to_s16_slice(&f_buf, &mut out_s16);
-                    if let Err(e) = alsa.write_s16(&out_s16) {
+                    f32_to_s16_slice(&f_buf, &mut alsa_out_s16);
+                    if let Err(e) = alsa.write_s16(&alsa_out_s16, &stop_flag) {
                         events.push_drop_oldest(AudioEvent::DeviceStopped { reason: e });
                         break;
                     }

@@ -90,10 +90,12 @@ impl HeightMap {
         let z0 = gz.floor() as isize;
         let tx = (gx - x0 as f32).clamp(0.0, 1.0);
         let tz = (gz - z0 as f32).clamp(0.0, 1.0);
+        let x1 = x0.saturating_add(1);
+        let z1 = z0.saturating_add(1);
         let h00 = self.sample_cell(x0, z0);
-        let h10 = self.sample_cell(x0 + 1, z0);
-        let h01 = self.sample_cell(x0, z0 + 1);
-        let h11 = self.sample_cell(x0 + 1, z0 + 1);
+        let h10 = self.sample_cell(x1, z0);
+        let h01 = self.sample_cell(x0, z1);
+        let h11 = self.sample_cell(x1, z1);
         let top = h00 + (h10 - h00) * tx;
         let bot = h01 + (h11 - h01) * tx;
         top + (bot - top) * tz
@@ -336,7 +338,7 @@ pub fn load_heightmap(
                 (side, side)
             }
         };
-        if w * h != cells {
+        if w.checked_mul(h) != Some(cells) {
             return Err("E_TERRAIN_CORRUPT: .r16 heightmap dimensions do not match byte size".to_string());
         }
         let heights: Vec<f32> = bytes

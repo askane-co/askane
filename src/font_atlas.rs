@@ -195,7 +195,11 @@ impl FontSystem {
                     break;
                 }
             }
-            if placed.is_none() && self.pages.len() < MAX_ATLAS_PAGES {
+            if placed.is_none()
+                && self.pages.len() < MAX_ATLAS_PAGES
+                && pad_w <= ATLAS_PAGE_DIM
+                && pad_h <= ATLAS_PAGE_DIM
+            {
                 let surface = Surface::new_r8(ATLAS_PAGE_DIM, ATLAS_PAGE_DIM, 0, budget)?;
                 self.pages.push(ShelfPage {
                     surface,
@@ -276,14 +280,17 @@ impl FontSystem {
 
             let mut cov = Vec::new();
             let (page_idx, ax, ay) = if dw > 0 && dh > 0 {
+                if dw + 1 > ATLAS_PAGE_DIM || dh + 1 > ATLAS_PAGE_DIM {
+                    return Err("Glyph dimensions exceed FontAtlas page size (1024x1024)".to_string());
+                }
                 let page = &font.pages[bg.page];
                 cov.resize((dw as usize) * (dh as usize), 0u8);
                 for py in 0..dh {
-                    let sy = bg.y + ((py * bg.height) / dh).clamp(0, bg.height - 1);
+                    let sy = bg.y + (((py as i64) * (bg.height as i64)) / (dh as i64)).clamp(0, (bg.height - 1) as i64) as i32;
                     let srow = (sy as usize) * (page.width as usize);
                     let drow = (py as usize) * (dw as usize);
                     for px in 0..dw {
-                        let sx = bg.x + ((px * bg.width) / dw).clamp(0, bg.width - 1);
+                        let sx = bg.x + (((px as i64) * (bg.width as i64)) / (dw as i64)).clamp(0, (bg.width - 1) as i64) as i32;
                         cov[drow + (px as usize)] = page.coverage[srow + (sx as usize)];
                     }
                 }

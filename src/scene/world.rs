@@ -199,20 +199,17 @@ impl Scene {
             render_tilemap_2d(&tm, buf, bw, bh, clip, cam_pos.x, cam_pos.z);
         }
 
-        // Compute directional/ambient tint scalar cleanly
-        let mut light_r = self.ambient[0];
-        let mut light_g = self.ambient[1];
-        let mut light_b = self.ambient[2];
+        // Compute base directional/ambient tint scalar cleanly
+        let mut base_light_r = self.ambient[0];
+        let mut base_light_g = self.ambient[1];
+        let mut base_light_b = self.ambient[2];
         for l in &self.lights {
             if l.kind == LightKind::Directional {
-                light_r += l.color[0] * l.intensity * 0.5;
-                light_g += l.color[1] * l.intensity * 0.5;
-                light_b += l.color[2] * l.intensity * 0.5;
+                base_light_r += l.color[0] * l.intensity * 0.5;
+                base_light_g += l.color[1] * l.intensity * 0.5;
+                base_light_b += l.color[2] * l.intensity * 0.5;
             }
         }
-        let lit_r = light_r.clamp(0.15, 1.5);
-        let lit_g = light_g.clamp(0.15, 1.5);
-        let lit_b = light_b.clamp(0.15, 1.5);
 
         // 3. Project placed 3D models (deterministic perspective projection + NDC depth test)
         let half_w = (bw as f32) * 0.5;
@@ -222,14 +219,28 @@ impl Scene {
         let forward = Vec3::new(-s_yaw, 0.0, -c_yaw);
         let up = Vec3::new(0.0, 1.0, 0.0);
 
-        for ent in &self.entities {
+        let mut visible: Vec<(usize, f32)> = self
+            .entities
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, ent)| {
+                let cz = ent.world_aabb.center().sub(cam_pos).dot(forward);
+                if cz > 0.5 && cz < far_clip {
+                    Some((idx, cz))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if depth.is_none() {
+            visible.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+
+        for (ent_idx, cz) in visible {
+            let ent = &self.entities[ent_idx];
             let c = ent.world_aabb.center();
             let sz = ent.world_aabb.size();
             let rel = c.sub(cam_pos);
-            let cz = rel.dot(forward);
-            if cz <= 0.5 || cz >= far_clip {
-                continue;
-            }
             let cx = rel.dot(right);
             let cy = rel.dot(up);
             let sx = (half_w + (cx / cz) * focal).round() as i32;
@@ -237,6 +248,39 @@ impl Scene {
             let rad_x = (((sz.x.max(sz.z) * 0.5) / cz) * focal).round().max(3.0) as i32;
             let rad_y = (((sz.y * 0.5) / cz) * focal).round().max(3.0) as i32;
             let frag_z = (cz / far_clip).clamp(0.0, 0.9999);
+
+            let mut er = base_light_r;
+            let mut eg = base_light_g;
+            let mut eb = base_light_b;
+            for l in &self.lights {
+                match l.kind {
+                    LightKind::Point2D | LightKind::Point3D | LightKind::Spot => {
+                        let d = c.sub(l.pos);
+                        let d2 = d.dot(d);
+                        let r2 = (l.radius * l.radius).max(1e-6);
+                        if d2 >= r2 {
+                            continue;
+                        }
+                        let mut atten = (1.0 - (d2 / r2)).max(0.0);
+                        if l.kind == LightKind::Spot {
+                            let dlen = d2.max(1e-8).sqrt();
+                            let cos_a = d.dot(l.dir) / dlen;
+                            if cos_a <= l.outer_cos {
+                                continue;
+                            }
+                            let span = (l.inner_cos - l.outer_cos).max(1e-4);
+                            atten *= ((cos_a - l.outer_cos) / span).clamp(0.0, 1.0);
+                        }
+                        er += l.color[0] * l.intensity * atten;
+                        eg += l.color[1] * l.intensity * atten;
+                        eb += l.color[2] * l.intensity * atten;
+                    }
+                    LightKind::Directional => {}
+                }
+            }
+            let lit_r = er.clamp(0.15, 1.5);
+            let lit_g = eg.clamp(0.15, 1.5);
+            let lit_b = eb.clamp(0.15, 1.5);
 
             let base_r = ((ent.tint_rgb >> 16) & 0xFF) as f32;
             let base_g = ((ent.tint_rgb >> 8) & 0xFF) as f32;

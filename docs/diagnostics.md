@@ -1,7 +1,7 @@
 <!-- askane:diagnostics:begin -->
 # Askane Diagnostic Code Reference
 
-Total documented codes: `45` (auto-synced with `src/diag.rs`). Run `askane --explain <CODE>` for full details.
+Total documented codes: `48` (auto-synced with `src/diag.rs`). Run `askane --explain <CODE>` for full details.
 
 | Code | Kind | Summary |
 | --- | --- | --- |
@@ -48,6 +48,9 @@ Total documented codes: `45` (auto-synced with `src/diag.rs`). Run `askane --exp
 | `E0565` | error | Static asset path escapes sandbox |
 | `W0101` | warning | Unused local variable |
 | `W0102` | warning | Unreachable match arm |
+| `W0106` | warning | Shared glTF child node across multiple parents |
+| `W0107` | warning | Auto-normalized non-unit mesh normals |
+| `W0109` | warning | Ignored optional glTF extension |
 | `W0501` | warning | Dynamic asset path cannot be verified statically |
 | `W0502` | warning | Literal asset path missing on disk |
 

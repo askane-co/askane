@@ -102,8 +102,9 @@ pub struct Lexer {
 
 impl Lexer {
     pub fn new(source: &str) -> Self {
+        let cleaned = source.strip_prefix('\u{FEFF}').unwrap_or(source);
         Self {
-            chars: source.chars().collect(),
+            chars: cleaned.chars().collect(),
             pos: 0,
             line: 1,
             col: 1,

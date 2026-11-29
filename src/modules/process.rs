@@ -18,6 +18,21 @@ mod proc_job {
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
+
+    #[repr(C)]
+    struct ThreadEntry32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: u32,
+    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -67,6 +82,53 @@ mod proc_job {
         fn AssignProcessToJobObject(hJob: Handle, hProcess: Handle) -> i32;
         fn TerminateJobObject(hJob: Handle, uExitCode: u32) -> i32;
         fn CloseHandle(hObject: Handle) -> i32;
+        fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> Handle;
+        fn Thread32First(hSnapshot: Handle, lpte: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(hSnapshot: Handle, lpte: *mut ThreadEntry32) -> i32;
+        fn OpenThread(dwDesiredAccess: u32, bInheritHandle: i32, dwThreadId: u32) -> Handle;
+        fn ResumeThread(hThread: Handle) -> u32;
+    }
+
+    pub fn resume_process(pid: u32) -> Result<(), String> {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return Err("CreateToolhelp32Snapshot failed".to_string());
+        }
+        let mut entry = ThreadEntry32 {
+            dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
+            cnt_usage: 0,
+            th32_thread_id: 0,
+            th32_owner_process_id: 0,
+            tp_base_pri: 0,
+            tp_delta_pri: 0,
+            dw_flags: 0,
+        };
+        let mut resumed = 0usize;
+        let mut ok = unsafe { Thread32First(snap, &mut entry) };
+        while ok != 0 {
+            if entry.th32_owner_process_id == pid {
+                let h_thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
+                if !h_thread.is_null() {
+                    let prev = unsafe { ResumeThread(h_thread) };
+                    unsafe {
+                        CloseHandle(h_thread);
+                    }
+                    if prev != u32::MAX {
+                        resumed += 1;
+                    }
+                }
+            }
+            entry.dw_size = std::mem::size_of::<ThreadEntry32>() as u32;
+            ok = unsafe { Thread32Next(snap, &mut entry) };
+        }
+        unsafe {
+            CloseHandle(snap);
+        }
+        if resumed == 0 {
+            Err("Failed to resume suspended child process".to_string())
+        } else {
+            Ok(())
+        }
     }
 
     pub struct ProcessJob {
@@ -105,8 +167,6 @@ mod proc_job {
                 TerminateJobObject(self.handle, 1);
             }
         }
-
-        pub fn disarm(&mut self) {}
     }
 
     impl Drop for ProcessJob {
@@ -148,10 +208,6 @@ mod proc_job {
                 self.active = false;
             }
         }
-
-        pub fn disarm(&mut self) {
-            self.active = false;
-        }
     }
 
     impl Drop for ProcessJob {
@@ -173,8 +229,6 @@ mod proc_job {
         }
 
         pub fn terminate(&mut self) {}
-
-        pub fn disarm(&mut self) {}
     }
 }
 
@@ -182,9 +236,49 @@ pub fn module() -> Value {
     build_module("process", &[("run", proc_run)], &[])
 }
 
+#[cfg(windows)]
+fn resolve_windows_command(vm: &VM, cmd: &str) -> Result<std::path::PathBuf, String> {
+    use std::path::PathBuf;
+    if cmd.contains('/') || cmd.contains('\\') || cmd.contains(':') {
+        return Ok(PathBuf::from(cmd));
+    }
+    let has_exe_ext = cmd
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"));
+    let target_name = if has_exe_ext {
+        cmd.to_string()
+    } else {
+        format!("{}.exe", cmd)
+    };
+    let sandbox_canon = std::fs::canonicalize(vm.sandbox_root()).ok();
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return Err(format!("process.run('{}'): PATH is not set", cmd));
+    };
+    for dir in std::env::split_paths(&path_os) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        if vm.is_sandboxed() {
+            if let (Some(sbx), Ok(dir_canon)) = (&sandbox_canon, std::fs::canonicalize(&dir)) {
+                if dir_canon.starts_with(sbx) {
+                    continue;
+                }
+            }
+        }
+        let candidate = dir.join(&target_name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "process.run('{}'): executable '{}' not found in PATH",
+        cmd, target_name
+    ))
+}
+
 fn proc_run(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
-    if args.is_empty() || args.len() > 2 {
-        return Err("process.run() expects (cmd, [args_list])".to_string());
+    if args.is_empty() || args.len() > 3 {
+        return Err("process.run() expects (cmd, [args_list], [opts_dict])".to_string());
     }
     let cmd = match &args[0] {
         Value::Str(s) => s.as_str(),
@@ -203,37 +297,169 @@ fn proc_run(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         .map_err(|e| format!("process.run(): {}", e))?;
 
     let mut cmd_args = Vec::new();
+    let mut args_bytes: usize = 0;
     if let Some(arg_list) = args.get(1) {
-        match arg_list {
-            Value::List(l) => {
-                for item in l.borrow().iter() {
-                    if cmd_args.len() >= 1024 {
-                        return Err("process.run() accepts at most 1024 arguments".to_string());
+        if !matches!(arg_list, Value::Unit) {
+            match arg_list {
+                Value::List(l) => {
+                    for item in l.borrow().iter() {
+                        if cmd_args.len() >= 1024 {
+                            return Err("process.run() accepts at most 1024 arguments".to_string());
+                        }
+                        let s = format!("{}", item);
+                        args_bytes = args_bytes.saturating_add(s.len());
+                        if args_bytes > 1024 * 1024 {
+                            return Err("process.run() arguments exceed 1 MiB limit".to_string());
+                        }
+                        cmd_args.push(s);
                     }
-                    cmd_args.push(format!("{}", item));
                 }
-            }
-            other => {
-                return Err(format!(
-                    "process.run() args must be a list, got '{}'",
-                    other.type_name()
-                ));
+                other => {
+                    return Err(format!(
+                        "process.run() args must be a list, got '{}'",
+                        other.type_name()
+                    ));
+                }
             }
         }
     }
 
     const MAX_OUT: usize = 4 * 1024 * 1024;
-    let mut command = Command::new(cmd);
+    let mut stdin_bytes: Option<Vec<u8>> = None;
+    let mut extra_env: Vec<(String, String)> = Vec::new();
+    let mut cwd_path: Option<std::path::PathBuf> = None;
+    let mut opt_timeout_ms: Option<u64> = None;
+
+    if let Some(opts_val) = args.get(2) {
+        if !matches!(opts_val, Value::Unit) {
+            let Value::Dict(d) = opts_val else {
+                return Err("process.run() 3rd argument (opts) must be a dict".to_string());
+            };
+            let map = d.borrow();
+            if let Some(sv) = map.get("stdin") {
+                if !matches!(sv, Value::Unit) {
+                    let data = match sv {
+                        Value::Str(s) => s.as_bytes().to_vec(),
+                        Value::Bytes(b) => b.as_ref().clone(),
+                        other => {
+                            return Err(format!(
+                                "process.run() opts.stdin expects str or bytes, got '{}'",
+                                other.type_name()
+                            ));
+                        }
+                    };
+                    if data.len() > MAX_OUT {
+                        return Err("process.run() opts.stdin exceeds 4 MiB limit".to_string());
+                    }
+                    vm.charge_io(data.len())?;
+                    stdin_bytes = Some(data);
+                }
+            }
+            if let Some(cv) = map.get("cwd") {
+                if !matches!(cv, Value::Unit) {
+                    let Value::Str(cs) = cv else {
+                        return Err("process.run() opts.cwd must be a string".to_string());
+                    };
+                    let resolved = vm.resolve_read_path(cs)?;
+                    if !resolved.is_dir() {
+                        return Err(format!(
+                            "process.run() opts.cwd '{}' is not a directory",
+                            cs
+                        ));
+                    }
+                    cwd_path = Some(resolved);
+                }
+            }
+            if let Some(tv) = map.get("timeout_ms") {
+                if !matches!(tv, Value::Unit) {
+                    let Value::Int(ms) = tv else {
+                        return Err("process.run() opts.timeout_ms must be an integer".to_string());
+                    };
+                    if *ms <= 0 {
+                        return Err("process.run() opts.timeout_ms must be positive".to_string());
+                    }
+                    opt_timeout_ms = Some(*ms as u64);
+                }
+            }
+            if let Some(ev) = map.get("env") {
+                if !matches!(ev, Value::Unit) {
+                    let Value::Dict(ed) = ev else {
+                        return Err("process.run() opts.env must be a dict".to_string());
+                    };
+                    let emap = ed.borrow();
+                    if emap.len() > 256 {
+                        return Err("process.run() opts.env exceeds 256 entries limit".to_string());
+                    }
+                    for (k, v) in emap.iter() {
+                        if k.is_empty() || k.contains('=') || k.contains('\0') {
+                            return Err(format!("process.run() invalid env key {:?}", k));
+                        }
+                        if vm.is_sandboxed() {
+                            let up = k.to_ascii_uppercase();
+                            if matches!(
+                                up.as_str(),
+                                "PATH"
+                                    | "PATHEXT"
+                                    | "COMSPEC"
+                                    | "LD_PRELOAD"
+                                    | "LD_LIBRARY_PATH"
+                                    | "LD_AUDIT"
+                            ) || up.starts_with("DYLD_")
+                            {
+                                return Err(format!(
+                                    "process.run() opts.env cannot override '{}' in sandbox mode",
+                                    k
+                                ));
+                            }
+                        }
+                        let vs = format!("{}", v);
+                        if vs.contains('\0') {
+                            return Err(format!("process.run() invalid env value for {:?}", k));
+                        }
+                        extra_env.push((k.clone(), vs));
+                    }
+                }
+            }
+        }
+    }
+
+    vm.charge_alloc(args_bytes)?;
+    vm.charge_work((args_bytes as u64) / 64 + 20)?;
+
+    #[cfg(windows)]
+    let program = resolve_windows_command(vm, cmd)?;
+    #[cfg(not(windows))]
+    let program = cmd;
+    let mut command = Command::new(&program);
     command
         .args(&cmd_args)
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for key in ["SystemRoot", "SYSTEMDRIVE", "windir", "PATH", "PATHEXT"] {
+    if let Some(ref dir) = cwd_path {
+        command.current_dir(dir);
+    }
+    #[cfg(windows)]
+    let env_keys = ["SystemRoot", "SYSTEMDRIVE", "windir", "PATH", "PATHEXT"];
+    #[cfg(not(windows))]
+    let env_keys = ["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL"];
+    for key in env_keys {
         if let Some(val) = std::env::var_os(key) {
             command.env(key, val);
         }
+    }
+    for (k, v) in &extra_env {
+        command.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(proc_job::CREATE_SUSPENDED);
     }
     #[cfg(unix)]
     {
@@ -250,6 +476,22 @@ fn proc_run(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             let _ = child.wait();
             return Err(format!("process.run('{}'): {}", cmd, e));
         }
+    };
+    #[cfg(windows)]
+    if let Err(e) = proc_job::resume_process(child.id()) {
+        job.terminate();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("process.run('{}'): {}", cmd, e));
+    }
+    let stdin_thread = if let (Some(data), Some(mut stdin_pipe)) = (stdin_bytes, child.stdin.take()) {
+        Some(thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin_pipe.write_all(&data);
+            drop(stdin_pipe);
+        }))
+    } else {
+        None
     };
     let stdout = child
         .stdout
@@ -277,6 +519,7 @@ fn proc_run(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             .map(|_| b);
         let _ = err_tx.send(res);
     });
+    let opt_deadline = opt_timeout_ms.map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
     let mut timeout_err: Option<String> = None;
     loop {
         match child.try_wait() {
@@ -286,7 +529,21 @@ fn proc_run(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
                 job.terminate();
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(st) = stdin_thread {
+                    let _ = st.join();
+                }
                 return Err(format!("process.run(): {}", e));
+            }
+        }
+        if let Some(dl) = opt_deadline {
+            if std::time::Instant::now() >= dl {
+                job.terminate();
+                let _ = child.kill();
+                timeout_err = Some(format!(
+                    "process timeout ({} ms exceeded)",
+                    opt_timeout_ms.unwrap_or(0)
+                ));
+                break;
             }
         }
         if let Err(err) = vm.check_timeout() {
@@ -339,9 +596,15 @@ fn proc_run(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         thread::sleep(Duration::from_millis(5));
     }
     if let Some(err) = timeout_err {
+        if let Some(st) = stdin_thread {
+            let _ = st.join();
+        }
         return Err(format!("process.run(): {}", err));
     }
-    job.disarm();
+    job.terminate();
+    if let Some(st) = stdin_thread {
+        let _ = st.join();
+    }
     let _ = out_thread.join();
     let _ = err_thread.join();
     let stdout = out_res
@@ -352,6 +615,9 @@ fn proc_run(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         .map_err(|e| format!("process.run(): {}", e))?;
     let stdout_bytes = &stdout[..stdout.len().min(MAX_OUT)];
     let stderr_bytes = &stderr[..stderr.len().min(MAX_OUT)];
+    let total_out = stdout_bytes.len().saturating_add(stderr_bytes.len());
+    vm.charge_io(total_out)?;
+    vm.charge_alloc(total_out)?;
 
     let mut res = new_dict_with_capacity(3);
     res.insert(

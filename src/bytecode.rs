@@ -152,6 +152,11 @@ pub enum Op {
     AddLocalsPop(u16, u16),
     SubLocalsPop(u16, u16),
     MulLocals(u16, u16),
+
+    // 0.20.1 Security opcodes (append-only cache tags 81..=83)
+    CheckNeeds,
+    CloseResource,
+    SleepChecked,
 }
 
 impl Op {
@@ -563,6 +568,239 @@ fn verify_proto_depth(proto: &FunctionProto, depth: usize) -> Result<(), String>
             _ => {}
         }
     }
+
+    // Abstract stack-height and try-depth verification across all reachable control-flow paths.
+    let init_h = proto.arity as usize + 1;
+    let mut seen: Vec<Option<(usize, usize)>> = vec![None; code_len];
+    let mut worklist: Vec<(usize, usize, usize)> = vec![(0, init_h, 0)];
+    while let Some((ip, h, td)) = worklist.pop() {
+        if let Some((prev_h, prev_td)) = seen[ip] {
+            if prev_h != h || prev_td != td {
+                return Err(format!(
+                    "Bytecode verification failed in '{}': stack/try depth mismatch at ip {} (got ({}, {}), expected ({}, {}))",
+                    proto.name, ip, h, td, prev_h, prev_td
+                ));
+            }
+            continue;
+        }
+        seen[ip] = Some((h, td));
+        let op = chunk.code[ip];
+
+        let check_local = |slot: u16| -> Result<(), String> {
+            if (slot as usize) >= h {
+                Err(format!(
+                    "Bytecode verification failed in '{}': uninitialized local slot {} at ip {} (stack height {})",
+                    proto.name, slot, ip, h
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        match op {
+            Op::GetLocal(s)
+            | Op::SetLocal(s)
+            | Op::AddLocalInt(s, _)
+            | Op::SubLocalInt(s, _)
+            | Op::LtLocalInt(s, _)
+            | Op::LeLocalInt(s, _)
+            | Op::IncLocalPop(s, _)
+            | Op::AppendLocalStr(s, _)
+            | Op::JumpIfLtLocalInt(s, _, _)
+            | Op::JumpIfLeLocalInt(s, _, _)
+            | Op::JumpIfGtLocalInt(s, _, _) => check_local(s)?,
+            Op::AddLocals(a, b)
+            | Op::SubLocals(a, b)
+            | Op::LtLocals(a, b)
+            | Op::GetIndexLocal(a, b)
+            | Op::SetIndexLocalPop(a, b)
+            | Op::AddLocalsPop(a, b)
+            | Op::SubLocalsPop(a, b)
+            | Op::MulLocals(a, b)
+            | Op::JumpIfLtLocals(a, b, _)
+            | Op::JumpIfLeLocals(a, b, _) => {
+                check_local(a)?;
+                check_local(b)?;
+            }
+            Op::ForPrep(s, _) | Op::ForIter(s, _) => {
+                check_local(s)?;
+                check_local(s + 1)?;
+                check_local(s + 2)?;
+            }
+            _ => {}
+        }
+
+        let push_edge = |wl: &mut Vec<(usize, usize, usize)>, target: usize, nh: usize, ntd: usize| -> Result<(), String> {
+            if target >= code_len {
+                return Err(format!(
+                    "Bytecode verification failed in '{}': control falls off end of chunk after ip {}",
+                    proto.name, ip
+                ));
+            }
+            if nh > 65_536 {
+                return Err(format!(
+                    "Bytecode verification failed in '{}': stack height overflow at ip {}",
+                    proto.name, ip
+                ));
+            }
+            wl.push((target, nh, ntd));
+            Ok(())
+        };
+
+        match op {
+            Op::Return | Op::Throw => {
+                if h < 1 {
+                    return Err(format!(
+                        "Bytecode verification failed in '{}': stack underflow at ip {}",
+                        proto.name, ip
+                    ));
+                }
+            }
+            Op::Jump(t) => {
+                push_edge(&mut worklist, t, h, td)?;
+            }
+            Op::SetupTry(catch_ip) => {
+                if td >= 1024 {
+                    return Err(format!(
+                        "Bytecode verification failed in '{}': try nesting too deep at ip {}",
+                        proto.name, ip
+                    ));
+                }
+                push_edge(&mut worklist, catch_ip, h + 1, td)?;
+                push_edge(&mut worklist, ip + 1, h, td + 1)?;
+            }
+            Op::PopTry => {
+                if td == 0 {
+                    return Err(format!(
+                        "Bytecode verification failed in '{}': unmatched PopTry at ip {}",
+                        proto.name, ip
+                    ));
+                }
+                push_edge(&mut worklist, ip + 1, h, td - 1)?;
+            }
+            Op::ForIter(_, exit_ip) => {
+                push_edge(&mut worklist, exit_ip, h, td)?;
+                push_edge(&mut worklist, ip + 1, h + 1, td)?;
+            }
+            Op::ForPrep(_, exit_ip)
+            | Op::JumpIfArgPresent(_, exit_ip)
+            | Op::JumpIfLtLocalInt(_, _, exit_ip)
+            | Op::JumpIfLeLocalInt(_, _, exit_ip)
+            | Op::JumpIfGtLocalInt(_, _, exit_ip)
+            | Op::JumpIfLtLocals(_, _, exit_ip)
+            | Op::JumpIfLeLocals(_, _, exit_ip) => {
+                push_edge(&mut worklist, exit_ip, h, td)?;
+                push_edge(&mut worklist, ip + 1, h, td)?;
+            }
+            Op::JumpIfFalsePop(t) => {
+                if h < 1 {
+                    return Err(format!(
+                        "Bytecode verification failed in '{}': stack underflow at ip {}",
+                        proto.name, ip
+                    ));
+                }
+                push_edge(&mut worklist, t, h - 1, td)?;
+                push_edge(&mut worklist, ip + 1, h - 1, td)?;
+            }
+            Op::JumpIfFalsePeek(t) | Op::JumpIfTruePeek(t) | Op::JumpIfNotUnitPeek(t) => {
+                if h < 1 {
+                    return Err(format!(
+                        "Bytecode verification failed in '{}': stack underflow at ip {}",
+                        proto.name, ip
+                    ));
+                }
+                push_edge(&mut worklist, t, h, td)?;
+                push_edge(&mut worklist, ip + 1, h, td)?;
+            }
+            _ => {
+                let (pops, pushes): (usize, usize) = match op {
+                    Op::Constant(_)
+                    | Op::ConstInt(_)
+                    | Op::Unit
+                    | Op::True
+                    | Op::False
+                    | Op::GetLocal(_)
+                    | Op::GetUpvalue(_)
+                    | Op::GetGlobal(_)
+                    | Op::AddLocalInt(_, _)
+                    | Op::SubLocalInt(_, _)
+                    | Op::LtLocalInt(_, _)
+                    | Op::LeLocalInt(_, _)
+                    | Op::AddLocals(_, _)
+                    | Op::SubLocals(_, _)
+                    | Op::LtLocals(_, _)
+                    | Op::GetIndexLocal(_, _)
+                    | Op::MulLocals(_, _)
+                    | Op::Closure(_, _)
+                    | Op::Import(_, _) => (0, 1),
+                    Op::Dup => (1, 2),
+                    Op::Dup2 => (2, 4),
+                    Op::Pop
+                    | Op::CloseUpvalue
+                    | Op::DefineGlobal(_)
+                    | Op::PushDefer(_)
+                    | Op::EnterSandbox(_)
+                    | Op::CheckNeeds
+                    | Op::CloseResource
+                    | Op::SleepChecked
+                    | Op::SetIndexLocalPop(_, _) => (1, 0),
+                    Op::SetLocal(_)
+                    | Op::SetUpvalue(_)
+                    | Op::SetGlobal(_)
+                    | Op::Neg
+                    | Op::Not
+                    | Op::IsNumeric
+                    | Op::GetAttr(_)
+                    | Op::OptGetAttr(_) => (1, 1),
+                    Op::IncLocalPop(_, _)
+                    | Op::AppendLocalStr(_, _)
+                    | Op::AddLocalsPop(_, _)
+                    | Op::SubLocalsPop(_, _)
+                    | Op::RunCleanups(_) => (0, 0),
+                    Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::Mod
+                    | Op::Eq
+                    | Op::Ne
+                    | Op::Lt
+                    | Op::Le
+                    | Op::Gt
+                    | Op::Ge
+                    | Op::In
+                    | Op::GetIndex
+                    | Op::SetAttr(_) => (2, 1),
+                    Op::SetIndex | Op::Slice(_) => (3, 1),
+                    Op::Call(argc) | Op::TailCall(argc) => (argc as usize + 1, 1),
+                    Op::CallNamed(pos_argc, kw_idx) => {
+                        (pos_argc as usize + chunk.kw_lists[kw_idx as usize].len() + 1, 1)
+                    }
+                    Op::MakeList(n) => (n as usize, 1),
+                    Op::MakeDict(n) | Op::MakeModule(_, n) => (2 * n as usize, 1),
+                    Op::MakeStructDef(idx) => match &chunk.constants[idx as usize] {
+                        Constant::Struct(st) => {
+                            let defs = st.fields.iter().filter(|(_, d)| *d).count();
+                            (defs + st.methods.len(), 1)
+                        }
+                        _ => unreachable!(),
+                    },
+                    Op::InitStruct(has_spread, kw_idx) => (
+                        1 + has_spread as usize + chunk.kw_lists[kw_idx as usize].len(),
+                        1,
+                    ),
+                    _ => unreachable!(),
+                };
+                if h < pops {
+                    return Err(format!(
+                        "Bytecode verification failed in '{}': stack underflow at ip {} (need {}, have {})",
+                        proto.name, ip, pops, h
+                    ));
+                }
+                let nh = h - pops + pushes;
+                push_edge(&mut worklist, ip + 1, nh, td)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -964,6 +1202,9 @@ fn write_op(w: &mut CacheWriter, op: &Op) -> Result<(), String> {
             w.u16(a);
             w.u16(b);
         }
+        Op::CheckNeeds => w.u8(81),
+        Op::CloseResource => w.u8(82),
+        Op::SleepChecked => w.u8(83),
     }
     Ok(())
 }
@@ -1052,6 +1293,9 @@ fn read_op(r: &mut CacheReader<'_>) -> Result<Op, String> {
         78 => Op::AddLocalsPop(r.u16()?, r.u16()?),
         79 => Op::SubLocalsPop(r.u16()?, r.u16()?),
         80 => Op::MulLocals(r.u16()?, r.u16()?),
+        81 => Op::CheckNeeds,
+        82 => Op::CloseResource,
+        83 => Op::SleepChecked,
         _ => return Err(format!("Unknown opcode tag {} in bytecode cache", tag)),
     })
 }
@@ -1147,7 +1391,7 @@ fn read_proto_cache(r: &mut CacheReader<'_>, depth: usize) -> Result<FunctionPro
     let min_arity = r.u8()?;
     let is_variadic = r.bool()?;
     let pn_len = r.usize_bounded(512, "param_names")?;
-    let mut param_names = Vec::with_capacity(pn_len);
+    let mut param_names = Vec::with_capacity(pn_len.min(r.data.len().saturating_sub(r.pos)).min(64));
     for _ in 0..pn_len {
         param_names.push(r.str()?);
     }
@@ -1156,15 +1400,19 @@ fn read_proto_cache(r: &mut CacheReader<'_>, depth: usize) -> Result<FunctionPro
     let is_main = r.bool()?;
 
     let code_len = r.usize_bounded(MAX_CACHE_CODE_LEN, "code")?;
-    let mut code = Vec::with_capacity(code_len);
-    let mut lines = Vec::with_capacity(code_len);
+    let cap_code = code_len
+        .min(r.data.len().saturating_sub(r.pos) / 5)
+        .min(4096);
+    let mut code = Vec::with_capacity(cap_code);
+    let mut lines = Vec::with_capacity(cap_code);
     for _ in 0..code_len {
         code.push(read_op(r)?);
         lines.push(r.u32()? as usize);
     }
 
     let const_len = r.usize_bounded(MAX_CACHE_CONST_LEN, "constants")?;
-    let mut constants = Vec::with_capacity(const_len);
+    let mut constants =
+        Vec::with_capacity(const_len.min(r.data.len().saturating_sub(r.pos)).min(1024));
     for _ in 0..const_len {
         let tag = r.u8()?;
         let c = match tag {
@@ -1176,12 +1424,14 @@ fn read_proto_cache(r: &mut CacheReader<'_>, depth: usize) -> Result<FunctionPro
             5 => {
                 let sname = r.str()?;
                 let flen = r.usize_bounded(4096, "struct fields")?;
-                let mut fields = Vec::with_capacity(flen);
+                let mut fields =
+                    Vec::with_capacity(flen.min(r.data.len().saturating_sub(r.pos)).min(256));
                 for _ in 0..flen {
                     fields.push((r.str()?, r.bool()?));
                 }
                 let mlen = r.usize_bounded(4096, "struct methods")?;
-                let mut methods = Vec::with_capacity(mlen);
+                let mut methods =
+                    Vec::with_capacity(mlen.min(r.data.len().saturating_sub(r.pos)).min(256));
                 for _ in 0..mlen {
                     methods.push(r.str()?);
                 }
@@ -1197,10 +1447,11 @@ fn read_proto_cache(r: &mut CacheReader<'_>, depth: usize) -> Result<FunctionPro
     }
 
     let uv_lists_len = r.usize_bounded(MAX_CACHE_CONST_LEN, "upvalue_lists")?;
-    let mut upvalue_lists = Vec::with_capacity(uv_lists_len);
+    let mut upvalue_lists =
+        Vec::with_capacity(uv_lists_len.min(r.data.len().saturating_sub(r.pos)).min(1024));
     for _ in 0..uv_lists_len {
         let n = r.usize_bounded(4096, "upvalue_list")?;
-        let mut list = Vec::with_capacity(n);
+        let mut list = Vec::with_capacity(n.min(r.data.len().saturating_sub(r.pos) / 3).min(256));
         for _ in 0..n {
             list.push(UpvalueDesc {
                 index: r.u16()?,
@@ -1211,10 +1462,11 @@ fn read_proto_cache(r: &mut CacheReader<'_>, depth: usize) -> Result<FunctionPro
     }
 
     let kw_lists_len = r.usize_bounded(MAX_CACHE_CONST_LEN, "kw_lists")?;
-    let mut kw_lists = Vec::with_capacity(kw_lists_len);
+    let mut kw_lists =
+        Vec::with_capacity(kw_lists_len.min(r.data.len().saturating_sub(r.pos)).min(1024));
     for _ in 0..kw_lists_len {
         let n = r.usize_bounded(512, "kw_list")?;
-        let mut list = Vec::with_capacity(n);
+        let mut list = Vec::with_capacity(n.min(r.data.len().saturating_sub(r.pos)).min(64));
         for _ in 0..n {
             list.push(r.str()?);
         }
@@ -1312,11 +1564,11 @@ pub fn try_load_cached_proto(
 ) -> Option<Rc<FunctionProto>> {
     let cache_file = cache_path_for(source_path)?;
     let dir_meta = std::fs::symlink_metadata(cache_file.parent()?).ok()?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+    if crate::modules::fs::is_symlink_or_reparse_point(&dir_meta) || !dir_meta.is_dir() {
         return None;
     }
     let file_meta = std::fs::symlink_metadata(&cache_file).ok()?;
-    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+    if crate::modules::fs::is_symlink_or_reparse_point(&file_meta) || !file_meta.is_file() {
         return None;
     }
     if file_meta.len() > MAX_CACHE_FILE_BYTES as u64 {
@@ -1342,14 +1594,14 @@ pub fn try_save_cached_proto(
         return;
     };
     if let Ok(meta) = std::fs::symlink_metadata(cache_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if crate::modules::fs::is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
             return;
         }
     } else if std::fs::create_dir_all(cache_dir).is_err() {
         return;
     }
     if let Ok(meta) = std::fs::symlink_metadata(&cache_file) {
-        if meta.file_type().is_symlink() {
+        if crate::modules::fs::is_symlink_or_reparse_point(&meta) {
             return;
         }
     }
@@ -1357,12 +1609,19 @@ pub fn try_save_cached_proto(
     let Ok(bytes) = encode_cached_proto(proto, &hash, is_module, include_specs) else {
         return;
     };
-    let tmp = cache_dir.join(format!("askane_cache_{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, &bytes).is_ok() {
+    let Ok((tmp, mut f)) =
+        crate::modules::fs::open_unique_temp_file(cache_dir, "askane_cache", "tmp")
+    else {
+        return;
+    };
+    use std::io::Write;
+    if f.write_all(&bytes).is_ok() {
+        drop(f);
         if std::fs::rename(&tmp, &cache_file).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     } else {
+        drop(f);
         let _ = std::fs::remove_file(&tmp);
     }
 }
@@ -1455,6 +1714,9 @@ mod tests {
             Op::AddLocalsPop(1, 2),
             Op::SubLocalsPop(1, 2),
             Op::MulLocals(1, 2),
+            Op::CheckNeeds,
+            Op::CloseResource,
+            Op::SleepChecked,
         ];
 
         let mut w = CacheWriter::new();
@@ -1491,9 +1753,9 @@ mod tests {
             upvalue_count: 0,
             is_main: true,
             chunk: Chunk {
-                code: vec![op, Op::Return],
+                code: vec![Op::Unit, Op::Unit, op, Op::Return],
                 constants,
-                lines: vec![1, 1],
+                lines: vec![1, 1, 1, 1],
                 upvalue_lists: vec![],
                 kw_lists: vec![],
                 limit_exceeded: false,
@@ -1514,5 +1776,29 @@ mod tests {
             ))
             .is_ok()
         );
+
+        let mk_raw = |code: Vec<Op>| FunctionProto {
+            ic_id: 2,
+            name: "forged".to_string(),
+            arity: 0,
+            min_arity: 0,
+            is_variadic: false,
+            param_names: vec![],
+            local_count: 2,
+            upvalue_count: 0,
+            is_main: true,
+            chunk: Chunk {
+                lines: vec![1; code.len()],
+                code,
+                constants: vec![Constant::Str(Rc::new("x".to_string()))],
+                upvalue_lists: vec![],
+                kw_lists: vec![],
+                limit_exceeded: false,
+            },
+        };
+        assert!(verify_proto(&mk_raw(vec![Op::Unit])).is_err());
+        assert!(verify_proto(&mk_raw(vec![Op::Pop, Op::Pop, Op::Return])).is_err());
+        assert!(verify_proto(&mk_raw(vec![Op::PopTry, Op::Unit, Op::Return])).is_err());
+        assert!(verify_proto(&mk_raw(vec![Op::AppendLocalStr(1, 0), Op::Return])).is_err());
     }
 }

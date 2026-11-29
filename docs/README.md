@@ -5,7 +5,7 @@ Central index for language documentation, security audit notes, roadmap, and vis
 | File | Description |
 | --- | --- |
 | [SYNTAX.md](SYNTAX.md) | Core Askane language specification (types, variables, strings, control flow, functions, modules) |
-| [../ROADMAP.md](../ROADMAP.md) | Completed milestones (`0.11.0 - 0.19.0`) and upcoming `0.20.0 - 0.22.0` engineering plan |
+| [../ROADMAP.md](../ROADMAP.md) | Completed milestones (`0.11.0 - 0.20.1`) and upcoming `0.21.0 - 0.22.0` engineering plan |
 | [../SECURITY_AUDIT.md](../SECURITY_AUDIT.md) | Sandbox policy, threat boundaries, and security audit findings |
 | [../bench/README.md](../bench/README.md) | Benchmark suite comparing Askane VM against Python and JS runtimes |
 | [../examples/README.md](../examples/README.md) | Runnable scripts and 2D demo projects |

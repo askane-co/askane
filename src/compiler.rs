@@ -838,9 +838,6 @@ impl Compiler {
                 Ok(())
             }
             Stmt::Needs { caps, span } => {
-                let helper_idx = self.current().chunk.add_string_constant("__check_needs");
-                self.emit(Op::GetGlobal(helper_idx), span.line);
-                self.push_temps(1);
                 let cap_count = caps.len();
                 for (name, args) in caps {
                     let nidx = self.current().chunk.add_string_constant(name);
@@ -860,9 +857,7 @@ impl Compiler {
                 }
                 self.pop_temps(cap_count);
                 self.emit(Op::MakeList(cap_count as u16), span.line);
-                self.pop_temps(1);
-                self.emit(Op::Call(1), span.line);
-                self.emit(Op::Pop, span.line);
+                self.emit(Op::CheckNeeds, span.line);
                 Ok(())
             }
             Stmt::Defer { body, span } => {
@@ -899,13 +894,8 @@ impl Compiler {
                     self.current().chunk.patch_jump(j, continue_target);
                 }
 
-                let sleep_idx = self.current().chunk.add_string_constant("__sleep_checked");
-                self.emit(Op::GetGlobal(sleep_idx), span.line);
-                self.push_temps(1);
                 self.compile_expr(interval)?;
-                self.pop_temps(1);
-                self.emit(Op::Call(1), span.line);
-                self.emit(Op::Pop, span.line);
+                self.emit(Op::SleepChecked, span.line);
 
                 self.emit(Op::Jump(loop_start), span.line);
                 for j in ctx.break_jumps {
@@ -1577,12 +1567,7 @@ impl Compiler {
                 let res_name = w.alias.clone().unwrap_or_else(|| "$with_res".to_string());
                 self.add_local(res_name.clone());
 
-                let defer_call = Expr::Call {
-                    callee: Box::new(Expr::Ident("__close_resource".to_string(), span)),
-                    args: vec![Expr::Ident(res_name, span)],
-                    span,
-                };
-                self.compile_function("<with_close>".to_string(), &[], &defer_call, span)?;
+                self.compile_with_closer(&res_name, span)?;
                 self.current().cleanup_scopes.push(with_depth);
                 self.emit(Op::PushDefer(with_depth as u16), span.line);
 
@@ -1623,13 +1608,8 @@ impl Compiler {
                 Ok(())
             }
             Expr::After { delay, body, span } => {
-                let sleep_idx = self.current().chunk.add_string_constant("__sleep_checked");
-                self.emit(Op::GetGlobal(sleep_idx), span.line);
-                self.push_temps(1);
                 self.compile_expr(delay)?;
-                self.pop_temps(1);
-                self.emit(Op::Call(1), span.line);
-                self.emit(Op::Pop, span.line);
+                self.emit(Op::SleepChecked, span.line);
                 self.compile_expr_inner(body, in_tail)
             }
             Expr::Match {
@@ -2071,6 +2051,43 @@ impl Compiler {
             is_variadic,
             param_names,
             local_count: Self::local_count(&compiled.chunk, compiled.arity as u16 + 1),
+            upvalue_count: compiled.upvalues.len() as u16,
+            is_main: compiled.is_main,
+            chunk: compiled.chunk,
+        });
+        let idx = self.current().chunk.add_constant(Constant::Function(proto));
+        let uv_idx = self.current().chunk.add_upvalue_list(upvalues);
+        self.emit(Op::Closure(idx, uv_idx), span.line);
+        Ok(())
+    }
+
+    fn compile_with_closer(&mut self, res_name: &str, span: Span) -> Result<(), String> {
+        let parent_is_main = self.frames.last().is_none_or(|f| f.is_main);
+        let mut func_compiler = FunctionCompiler::new("<with_close>".to_string(), 0, parent_is_main);
+        func_compiler.scope_depth = 1;
+        self.frames.push(func_compiler);
+        let cur_idx = self.frames.len() - 1;
+        let Some(uv) = self.resolve_upvalue(cur_idx, res_name) else {
+            self.frames.pop();
+            return Err("Internal compiler error: failed to capture 'with' resource".to_string());
+        };
+        self.emit(Op::GetUpvalue(uv), span.line);
+        self.emit(Op::CloseResource, span.line);
+        self.emit(Op::Unit, span.line);
+        self.emit(Op::Return, span.line);
+        let compiled = self.frames.pop().unwrap();
+        if compiled.chunk.limit_exceeded {
+            return Err("Bytecode constant/local limit exceeded".to_string());
+        }
+        let upvalues = compiled.upvalues.clone();
+        let proto = Rc::new(FunctionProto {
+            ic_id: crate::bytecode::next_ic_id(),
+            name: compiled.name,
+            arity: 0,
+            min_arity: 0,
+            is_variadic: false,
+            param_names: Vec::new(),
+            local_count: Self::local_count(&compiled.chunk, 1),
             upvalue_count: compiled.upvalues.len() as u16,
             is_main: compiled.is_main,
             chunk: compiled.chunk,

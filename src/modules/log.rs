@@ -26,6 +26,11 @@ thread_local! {
     static LOG_JSON: Cell<bool> = const { Cell::new(false) };
 }
 
+pub fn reset_state() {
+    LOG_LEVEL.with(|c| c.set(1));
+    LOG_JSON.with(|c| c.set(false));
+}
+
 fn log_set_json(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.len() != 1 {
         return Err("log.json() expects 1 boolean argument".to_string());
@@ -109,6 +114,60 @@ fn consume_unquoted_secret(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+const AUTH_SCHEMES: &[&str] = &["bearer ", "basic ", "token ", "digest ", "apikey "];
+
+fn match_auth_scheme_prefix(rest_lower: &str, prev_byte: Option<u8>) -> Option<usize> {
+    if let Some(b) = prev_byte {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            return None;
+        }
+    }
+    for scheme in AUTH_SCHEMES {
+        if rest_lower.starts_with(scheme) {
+            return Some(scheme.len());
+        }
+    }
+    None
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn sanitize_text_log(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub(crate) fn redact_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -116,10 +175,34 @@ pub(crate) fn redact_secrets(text: &str) -> String {
     let bytes = text.as_bytes();
     while i < bytes.len() {
         let rest_lower = &lower[i..];
-        if rest_lower.starts_with("bearer ") {
-            out.push_str(&text[i..i + 7]);
+        let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+        if rest_lower.starts_with("://") {
+            out.push_str("://");
+            i += 3;
+            let mut j = i;
+            let mut at_pos = None;
+            while j < bytes.len()
+                && !bytes[j].is_ascii_whitespace()
+                && !matches!(bytes[j], b'/' | b'?' | b'#' | b'"' | b'\'' | b')' | b'>')
+            {
+                if bytes[j] == b'@' {
+                    at_pos = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(at) = at_pos {
+                if bytes[i..at].contains(&b':') {
+                    out.push_str("[REDACTED]@");
+                    i = at + 1;
+                }
+            }
+            continue;
+        }
+        if let Some(scheme_len) = match_auth_scheme_prefix(rest_lower, prev) {
+            out.push_str(&text[i..i + scheme_len]);
             out.push_str("[REDACTED]");
-            i += 7;
+            i += scheme_len;
             while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
                 i += 1;
             }
@@ -172,8 +255,8 @@ pub(crate) fn redact_secrets(text: &str) -> String {
                 }
             } else {
                 out.push_str("[REDACTED]");
-                if lower[i..].starts_with("bearer ") {
-                    i += 7;
+                if let Some(scheme_len) = match_auth_scheme_prefix(&lower[i..], None) {
+                    i += scheme_len;
                     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
                         i += 1;
                     }
@@ -230,7 +313,7 @@ fn redact_value_json(
                     } else {
                         redact_value_json(&map[k], depth + 1, seen)
                     };
-                    pairs.push(format!("{:?}:{}", k, safe_v));
+                    pairs.push(format!("{}:{}", json_escape_str(k), safe_v));
                 }
                 format!("{{{}}}", pairs.join(","))
             } else {
@@ -275,7 +358,7 @@ fn redact_value_json(
                     } else {
                         redact_value_json(val, depth + 1, seen)
                     };
-                    pairs.push(format!("{:?}:{}", name, safe_v));
+                    pairs.push(format!("{}:{}", json_escape_str(name), safe_v));
                 }
                 format!("{{{}}}", pairs.join(","))
             } else {
@@ -284,7 +367,7 @@ fn redact_value_json(
             seen.remove(&ptr);
             out
         }
-        other => format!("{:?}", redact_secrets(&other.to_string())),
+        other => json_escape_str(&redact_secrets(&other.to_string())),
     }
 }
 
@@ -386,12 +469,12 @@ fn format_structured(tag: &str, args: &[Value], as_json: bool) -> String {
                         } else {
                             redact_value_json(&map[k], 0, &mut seen)
                         };
-                        pairs.push(format!("{:?}:{}", k, safe_v));
+                        pairs.push(format!("{}:{}", json_escape_str(k), safe_v));
                     }
                     return format!(
-                        "{{\"level\":{:?},\"msg\":{:?},\"fields\":{{{}}}}}",
-                        tag,
-                        msg,
+                        "{{\"level\":{},\"msg\":{},\"fields\":{{{}}}}}",
+                        json_escape_str(tag),
+                        json_escape_str(&msg),
                         pairs.join(",")
                     );
                 } else {
@@ -400,11 +483,16 @@ fn format_structured(tag: &str, args: &[Value], as_json: bool) -> String {
                         let safe_v = if is_secret_field_key(k) {
                             "[REDACTED]".to_string()
                         } else {
-                            redact_value_text(&map[k], 0, &mut seen)
+                            sanitize_text_log(&redact_value_text(&map[k], 0, &mut seen))
                         };
-                        kvs.push(format!("{}={}", k, safe_v));
+                        kvs.push(format!("{}={}", sanitize_text_log(k), safe_v));
                     }
-                    return format!("[{}] {} {}", tag, msg, kvs.join(" "));
+                    return format!(
+                        "[{}] {} {}",
+                        sanitize_text_log(tag),
+                        sanitize_text_log(&msg),
+                        kvs.join(" ")
+                    );
                 }
             }
         }
@@ -415,9 +503,13 @@ fn format_structured(tag: &str, args: &[Value], as_json: bool) -> String {
         .collect();
     let msg = redact_secrets(&parts.join(" "));
     if as_json {
-        format!("{{\"level\":{:?},\"msg\":{:?}}}", tag, msg)
+        format!(
+            "{{\"level\":{},\"msg\":{}}}",
+            json_escape_str(tag),
+            json_escape_str(&msg)
+        )
     } else {
-        format!("[{}] {}", tag, msg)
+        format!("[{}] {}", sanitize_text_log(tag), sanitize_text_log(&msg))
     }
 }
 

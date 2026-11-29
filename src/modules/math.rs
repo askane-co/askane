@@ -138,8 +138,14 @@ fn m_clamp(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let v = to_f64(&args[0], "clamp")?;
     let lo = to_f64(&args[1], "clamp")?;
     let hi = to_f64(&args[2], "clamp")?;
+    if lo.is_nan() || hi.is_nan() {
+        return Err("math.clamp() bounds cannot be NaN".to_string());
+    }
     if lo > hi {
         return Err("math.clamp() requires min <= max".to_string());
+    }
+    if v.is_nan() {
+        return Ok(Value::Float(f64::NAN));
     }
     Ok(Value::Float(v.clamp(lo, hi)))
 }

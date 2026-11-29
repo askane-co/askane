@@ -324,8 +324,12 @@ pub fn mount_bundle_file(
     path: &str,
     prefix_opt: Option<&str>,
 ) -> Result<i64, String> {
-    let resolved = vm.resolve_read_path(path)?;
-    let bytes = read_limited_disk_file(vm, &resolved, path, false)?;
+    let bytes = match vm.vfs_read_bytes(path)? {
+        crate::bundle::VfsRead::PakBytes(b) => b,
+        crate::bundle::VfsRead::DiskPath(resolved) => {
+            read_limited_disk_file(vm, &resolved, path, false)?
+        }
+    };
     mount_bundle_bytes(vm, bytes, prefix_opt)
 }
 
@@ -539,12 +543,18 @@ pub fn bundle_list_entries() -> Vec<String> {
 
 fn cache_key_for(source_key: &str, opts: &DecodeOpts) -> String {
     format!(
-        "{}|f={}|c={}|m={}|crc={}",
+        "{}|f={}|c={}|m={}|crc={}|mf={}|md={}",
         source_key,
         opts.format.map(|f| f.name()).unwrap_or("auto"),
         opts.color_space.map(|c| c.name()).unwrap_or("auto"),
         opts.mipmaps.map(|b| if b { "1" } else { "0" }).unwrap_or("auto"),
-        if opts.strict_crc { "1" } else { "0" }
+        if opts.strict_crc { "1" } else { "0" },
+        opts.max_frames
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "auto".to_string()),
+        opts.max_dim
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "auto".to_string()),
     )
 }
 
@@ -630,15 +640,17 @@ pub fn load_image_cached(
                 if r.used_bytes.saturating_add(img_bytes) <= r.max_bytes {
                     r.tick += 1;
                     let tick = r.tick;
-                    r.used_bytes += img_bytes;
-                    r.cache.insert(
+                    if let Some(old) = r.cache.insert(
                         ckey,
                         CacheEntry {
                             image: Rc::clone(&img),
                             bytes: img_bytes,
                             last_used: tick,
                         },
-                    );
+                    ) {
+                        r.used_bytes = r.used_bytes.saturating_sub(old.bytes);
+                    }
+                    r.used_bytes = r.used_bytes.saturating_add(img_bytes);
                 }
             }
         });

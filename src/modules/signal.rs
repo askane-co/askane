@@ -105,12 +105,13 @@ fn sig_set(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let inst = expect_signal(&args[0], "signal.set()")?;
     let new_val = args[1].clone();
 
-    let (old_val, depth, callbacks) = {
+    let old_val = inst.fields.borrow()[0].clone();
+    if old_val.equals_vm(&new_val, vm)? {
+        return Ok(Value::Bool(false));
+    }
+
+    let (depth, callbacks) = {
         let mut fields = inst.fields.borrow_mut();
-        let old = fields[0].clone();
-        if old.equals_vm(&new_val, vm)? {
-            return Ok(Value::Bool(false));
-        }
         let depth = match fields[3] {
             Value::Int(d) => d,
             _ => 0,
@@ -127,12 +128,12 @@ fn sig_set(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             Value::List(l) => l.borrow().clone(),
             _ => Vec::new(),
         };
-        (old, depth, cbs)
+        (depth, cbs)
     };
 
     let mut run_res = Ok(());
     for entry in callbacks {
-        if let Value::List(pair) = entry {
+        if let Value::List(ref pair) = entry {
             let cb = pair.borrow().get(1).cloned().unwrap_or(Value::Unit);
             if !matches!(cb, Value::Unit) {
                 if let Err(e) = vm.call_value(cb, &[new_val.clone(), old_val.clone()]) {

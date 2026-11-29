@@ -230,11 +230,18 @@ impl NavGrid {
                 return true;
             }
             let e2 = 2 * err;
-            if e2 > -dy {
+            let step_x = e2 > -dy;
+            let step_y = e2 < dx;
+            if step_x && step_y {
+                if !self.is_walkable(x + sx, y) || !self.is_walkable(x, y + sy) {
+                    return false;
+                }
+            }
+            if step_x {
                 err -= dy;
                 x += sx;
             }
-            if e2 < dx {
+            if step_y {
                 err += dx;
                 y += sy;
             }
@@ -274,13 +281,15 @@ impl NavGrid {
         }
         let goal_idx = (gy as usize) * self.width + (gx as usize);
         dists[goal_idx] = 0;
-        let mut queue = std::collections::VecDeque::new();
-        queue.push_back(goal_idx);
+        let mut heap = std::collections::BinaryHeap::new();
+        heap.push(std::cmp::Reverse((0i32, goal_idx)));
         let dirs = [(0, -1), (1, 0), (0, 1), (-1, 0)];
-        while let Some(idx) = queue.pop_front() {
+        while let Some(std::cmp::Reverse((cur_d, idx))) = heap.pop() {
+            if dists[idx] >= 0 && cur_d > dists[idx] {
+                continue;
+            }
             let cx = (idx % self.width) as i32;
             let cy = (idx / self.width) as i32;
-            let next_d = dists[idx] + 1;
             for (dx, dy) in dirs {
                 let nx = cx + dx;
                 let ny = cy + dy;
@@ -288,9 +297,11 @@ impl NavGrid {
                     continue;
                 }
                 let nidx = (ny as usize) * self.width + (nx as usize);
-                if dists[nidx] < 0 {
+                let step_cost = (self.costs[nidx] as i32).max(1);
+                let next_d = cur_d.saturating_add(step_cost);
+                if dists[nidx] < 0 || next_d < dists[nidx] {
                     dists[nidx] = next_d;
-                    queue.push_back(nidx);
+                    heap.push(std::cmp::Reverse((next_d, nidx)));
                 }
             }
         }

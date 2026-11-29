@@ -99,6 +99,22 @@ pub fn try_load_askas<T>(
         return None;
     }
     let path = askas_cache_path(vm, source_key_bytes, parser_id);
+    let assets_dir = path.parent()?;
+    let cache_dir = assets_dir.parent()?;
+    for d in [cache_dir, assets_dir] {
+        let dm = fs::symlink_metadata(d).ok()?;
+        if crate::modules::fs::is_symlink_or_reparse_point(&dm) || !dm.is_dir() {
+            return None;
+        }
+    }
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if crate::modules::fs::is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        return None;
+    }
+    let max_len = (crate::scene::asset::MAX_ASSET_BYTES + ASKAS_HEADER_LEN) as u64;
+    if meta.len() > max_len {
+        return None;
+    }
     let raw = fs::read(&path).ok()?;
     let payload = decode_and_verify_askas(&raw, parser_id).ok()?;
     deserialize_and_verify(payload).ok()
@@ -108,24 +124,47 @@ pub fn try_store_askas(vm: &VM, source_key_bytes: &[u8], parser_id: ParserId, pa
     if !vm.use_bytecode_cache() {
         return;
     }
-    let cache_probe = vm.sandbox_root().join("assets");
-    if !vm.can_write_cache_for(&cache_probe) {
+    let path = askas_cache_path(vm, source_key_bytes, parser_id);
+    if !vm.can_write_cache_path(&path) {
         return;
     }
-    let path = askas_cache_path(vm, source_key_bytes, parser_id);
-    if let Some(parent) = path.parent() {
-        if fs::create_dir_all(parent).is_err() {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(cache_root) = parent.parent() else {
+        return;
+    };
+    if let Ok(m) = fs::symlink_metadata(cache_root) {
+        if crate::modules::fs::is_symlink_or_reparse_point(&m) || !m.is_dir() {
+            return;
+        }
+    }
+    if let Ok(m) = fs::symlink_metadata(parent) {
+        if crate::modules::fs::is_symlink_or_reparse_point(&m) || !m.is_dir() {
+            return;
+        }
+    } else if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    if let Ok(m) = fs::symlink_metadata(&path) {
+        if crate::modules::fs::is_symlink_or_reparse_point(&m) {
             return;
         }
     }
     let Ok(blob) = encode_askas(parser_id, payload) else {
         return;
     };
-    let tmp = path.with_extension("askas.tmp");
-    if fs::write(&tmp, &blob).is_ok() {
+    let Ok((tmp, mut f)) = crate::modules::fs::open_unique_temp_file(parent, "askas", "tmp") else {
+        return;
+    };
+    use std::io::Write;
+    if f.write_all(&blob).is_ok() {
+        drop(f);
         if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::write(&path, &blob);
+            let _ = fs::remove_file(&tmp);
         }
+    } else {
+        drop(f);
         let _ = fs::remove_file(&tmp);
     }
 }

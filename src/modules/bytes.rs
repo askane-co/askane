@@ -11,7 +11,10 @@ pub fn module() -> Value {
         &[
             ("from_utf8", bytes_from_utf8),
             ("from_utf8_lossy", bytes_from_utf8_lossy),
+            ("decode_utf8", bytes_from_utf8),
+            ("decode_utf8_lossy", bytes_from_utf8_lossy),
             ("to_utf8", bytes_to_utf8),
+            ("encode_utf8", bytes_to_utf8),
             ("from_str", bytes_to_utf8),
             ("from_list", bytes_from_list),
             ("to_list", bytes_to_list),

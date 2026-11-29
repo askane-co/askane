@@ -24,11 +24,30 @@ pub fn module() -> Value {
     )
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn zeroize_u32(buf: &mut [u32]) {
+    for w in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(w, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 pub(crate) fn hmac_sha256_raw(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut k_block = [0u8; 64];
     if key.len() > 64 {
-        let hashed = sha256_bytes(key);
+        let mut hashed = sha256_bytes(key);
         k_block[..32].copy_from_slice(&hashed);
+        zeroize_bytes(&mut hashed);
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
@@ -38,14 +57,19 @@ pub(crate) fn hmac_sha256_raw(key: &[u8], data: &[u8]) -> [u8; 32] {
         inner.push(b ^ 0x36);
     }
     inner.extend_from_slice(data);
-    let inner_hash = sha256_bytes(&inner);
+    let mut inner_hash = sha256_bytes(&inner);
 
     let mut outer = Vec::with_capacity(64 + 32);
     for b in k_block {
         outer.push(b ^ 0x5c);
     }
     outer.extend_from_slice(&inner_hash);
-    sha256_bytes(&outer)
+    let out = sha256_bytes(&outer);
+    zeroize_bytes(&mut k_block);
+    zeroize_bytes(&mut inner);
+    zeroize_bytes(&mut outer);
+    zeroize_bytes(&mut inner_hash);
+    out
 }
 
 pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -54,9 +78,9 @@ pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff: u8 = 0;
     for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
+        diff |= std::hint::black_box(a[i]) ^ std::hint::black_box(b[i]);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 #[inline]
@@ -115,6 +139,8 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
         let w = working[i].wrapping_add(initial[i]);
         out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
+    zeroize_u32(&mut initial);
+    zeroize_u32(&mut working);
     out
 }
 
@@ -316,11 +342,13 @@ pub(crate) fn chacha20_poly1305_seal(
     plaintext: &[u8],
     aad: &[u8],
 ) -> Vec<u8> {
-    let otk_block = chacha20_block(key, 0, nonce);
+    let mut otk_block = chacha20_block(key, 0, nonce);
     let mut otk = [0u8; 32];
     otk.copy_from_slice(&otk_block[..32]);
     let mut out = chacha20_xor(key, 1, nonce, plaintext);
     let tag = poly1305_aead_tag(&otk, aad, &out);
+    zeroize_bytes(&mut otk_block);
+    zeroize_bytes(&mut otk);
     out.extend_from_slice(&tag);
     out
 }
@@ -338,10 +366,12 @@ pub(crate) fn chacha20_poly1305_open(
     let ct = &sealed[..split];
     let expected_tag = &sealed[split..];
 
-    let otk_block = chacha20_block(key, 0, nonce);
+    let mut otk_block = chacha20_block(key, 0, nonce);
     let mut otk = [0u8; 32];
     otk.copy_from_slice(&otk_block[..32]);
     let actual_tag = poly1305_aead_tag(&otk, aad, ct);
+    zeroize_bytes(&mut otk_block);
+    zeroize_bytes(&mut otk);
     if !ct_eq_bytes(&actual_tag, expected_tag) {
         return Err("crypto.open(): authentication failed".to_string());
     }
@@ -387,6 +417,9 @@ fn crypto_constant_time_eq(vm: &mut VM, args: &[Value]) -> Result<Value, String>
     }
     let a = args[0].as_bytes_cow("crypto.constant_time_eq()")?;
     let b = args[1].as_bytes_cow("crypto.constant_time_eq()")?;
+    if a.len() > MAX_CRYPTO_INPUT || b.len() > MAX_CRYPTO_INPUT {
+        return Err("crypto.constant_time_eq(): input exceeds 32 MiB limit".to_string());
+    }
     vm.charge_work((a.len().max(b.len()) as u64) / 32 + 1)?;
     Ok(Value::Bool(ct_eq_bytes(&a, &b)))
 }

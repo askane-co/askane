@@ -70,7 +70,7 @@ fn test_assert_err(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     match vm.call_value(func, &[]) {
         Ok(v) => Err(format!("assert_err failed: expected error, got {}", v)),
         Err(err) => {
-            if VM::is_unrecoverable_error(&err) {
+            if vm.is_fatal_active() {
                 return Err(err);
             }
             if args.len() == 2 {
@@ -87,7 +87,25 @@ fn test_assert_err(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     }
 }
 
-fn format_snapshot_canonical(v: &Value, depth: usize, out: &mut String) -> Result<(), String> {
+const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+
+fn format_snapshot_canonical(
+    vm: &mut VM,
+    v: &Value,
+    depth: usize,
+    out: &mut String,
+    seen: &mut std::collections::HashSet<usize>,
+    last_charged: &mut usize,
+) -> Result<(), String> {
+    if out.len() > MAX_SNAPSHOT_BYTES {
+        return Err("test.assert_snapshot(): formatted snapshot exceeds 4 MiB limit".to_string());
+    }
+    let delta = out.len().saturating_sub(*last_charged);
+    if delta >= 4096 {
+        vm.charge_alloc(delta)?;
+        vm.check_timeout()?;
+        *last_charged = out.len();
+    }
     if depth > 32 {
         out.push_str("<depth-limit>");
         return Ok(());
@@ -100,23 +118,48 @@ fn format_snapshot_canonical(v: &Value, depth: usize, out: &mut String) -> Resul
         Value::Str(s) => out.push_str(&format!("{:?}", s)),
         Value::Bytes(b) => {
             out.push_str("b\"");
-            for &byte in b.iter() {
+            for (idx, &byte) in b.iter().enumerate() {
+                if idx & 1023 == 0 {
+                    if out.len() > MAX_SNAPSHOT_BYTES {
+                        return Err(
+                            "test.assert_snapshot(): formatted snapshot exceeds 4 MiB limit"
+                                .to_string(),
+                        );
+                    }
+                    vm.check_timeout()?;
+                }
                 out.push_str(&format!("\\x{:02x}", byte));
             }
             out.push('"');
         }
         Value::List(list) => {
+            let ptr = std::rc::Rc::as_ptr(list) as usize;
+            if !seen.insert(ptr) {
+                out.push_str("<cycle>");
+                return Ok(());
+            }
             let items = list.borrow();
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                format_snapshot_canonical(item, depth + 1, out)?;
+                if let Err(e) =
+                    format_snapshot_canonical(vm, item, depth + 1, out, seen, last_charged)
+                {
+                    seen.remove(&ptr);
+                    return Err(e);
+                }
             }
             out.push(']');
+            seen.remove(&ptr);
         }
         Value::Dict(dict) => {
+            let ptr = std::rc::Rc::as_ptr(dict) as usize;
+            if !seen.insert(ptr) {
+                out.push_str("<cycle>");
+                return Ok(());
+            }
             let map = dict.borrow();
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             entries.sort_by(|a, b| a.0.cmp(b.0));
@@ -126,11 +169,20 @@ fn format_snapshot_canonical(v: &Value, depth: usize, out: &mut String) -> Resul
                     out.push_str(", ");
                 }
                 out.push_str(&format!("{:?}: ", k));
-                format_snapshot_canonical(val, depth + 1, out)?;
+                if let Err(e) =
+                    format_snapshot_canonical(vm, val, depth + 1, out, seen, last_charged)
+                {
+                    seen.remove(&ptr);
+                    return Err(e);
+                }
             }
             out.push('}');
+            seen.remove(&ptr);
         }
         other => out.push_str(&format!("{}", other)),
+    }
+    if out.len() > MAX_SNAPSHOT_BYTES {
+        return Err("test.assert_snapshot(): formatted snapshot exceeds 4 MiB limit".to_string());
     }
     Ok(())
 }
@@ -158,14 +210,21 @@ fn test_assert_snapshot(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     }
 
     let mut actual = String::new();
-    format_snapshot_canonical(&args[1], 0, &mut actual)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut last_charged = 0usize;
+    format_snapshot_canonical(vm, &args[1], 0, &mut actual, &mut seen, &mut last_charged)?;
     actual.push('\n');
+    let rem = actual.len().saturating_sub(last_charged);
+    if rem > 0 {
+        vm.charge_alloc(rem)?;
+    }
 
     let snap_rel = format!("__snapshots__/{}.snap", name);
     let snap_path = vm.resolve_write_path(&snap_rel)?;
     crate::modules::fs::check_safe_write_target(vm, &snap_path, &snap_rel)?;
 
     if vm.should_update_snapshots() || !snap_path.exists() {
+        vm.charge_io(actual.len())?;
         if let Some(parent) = snap_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -176,6 +235,7 @@ fn test_assert_snapshot(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let expected = std::fs::read_to_string(&snap_path)
         .map_err(|e| format!("test.assert_snapshot('{}') failed to read: {}", name, e))?
         .replace("\r\n", "\n");
+    vm.charge_io(expected.len())?;
     if expected == actual {
         return Ok(Value::Unit);
     }

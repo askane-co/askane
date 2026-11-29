@@ -37,7 +37,7 @@ fn resolve_obj_index(raw_i: i64, total: usize, kind: &str) -> Result<usize, Stri
         }
         Ok(idx)
     } else {
-        let back = (-raw_i) as usize;
+        let back = raw_i.unsigned_abs() as usize;
         if back > total {
             return Err(format!(
                 "E_MESH_CORRUPT: OBJ negative {} index {} out of range ({})",

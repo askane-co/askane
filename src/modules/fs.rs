@@ -54,6 +54,63 @@ fn expect_str<'a>(v: &'a Value, fn_name: &str) -> Result<&'a str, String> {
 
 const MAX_FS_BYTES: usize = 32 * 1024 * 1024;
 
+pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn open_unique_temp_file(
+    dir: &std::path::Path,
+    prefix: &str,
+    ext: &str,
+) -> Result<(std::path::PathBuf, File), String> {
+    let mut rnd = [0u8; 8];
+    for _ in 0..32 {
+        let token = if crate::modules::random::os_random_bytes(&mut rnd).is_ok() {
+            u64::from_le_bytes(rnd)
+        } else {
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        };
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".{}_{}_{:016x}_{}.{}", prefix, std::process::id(), token, seq, ext);
+        let candidate = dir.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => return Ok((candidate, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to create temp file: {}", e)),
+        }
+    }
+    Err("Failed to allocate unique temp file".to_string())
+}
+
+pub(crate) fn next_secure_handle_id(fallback: &mut u64) -> u64 {
+    let mut rnd = [0u8; 8];
+    if crate::modules::random::os_random_bytes(&mut rnd).is_ok() {
+        // Mask to positive 63-bit non-zero i64-safe token
+        let v = u64::from_le_bytes(rnd) & 0x7FFF_FFFF_FFFF_FFFF;
+        if v > 0 {
+            return v;
+        }
+    }
+    let id = *fallback;
+    *fallback = fallback.saturating_add(1);
+    id
+}
+
 pub(crate) fn check_safe_write_target(
     vm: &VM,
     path_buf: &std::path::Path,
@@ -61,8 +118,25 @@ pub(crate) fn check_safe_write_target(
 ) -> Result<(), String> {
     if vm.is_sandboxed() {
         if let Ok(meta) = fs::symlink_metadata(path_buf) {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 return Err(format!("Refusing to overwrite symlink '{}'", raw));
+            }
+        }
+        if let Some(fname) = path_buf.file_name().and_then(|n| n.to_str()) {
+            let low_name = fname.to_ascii_lowercase();
+            if matches!(
+                low_name.as_str(),
+                ".bashrc"
+                    | ".zshrc"
+                    | ".profile"
+                    | ".bash_profile"
+                    | ".zprofile"
+                    | ".gitconfig"
+            ) {
+                return Err(format!(
+                    "Writing sensitive dotfile '{}' is blocked in sandbox mode",
+                    fname
+                ));
             }
         }
         if let Some(ext) = path_buf.extension().and_then(|e| e.to_str()) {
@@ -74,6 +148,11 @@ pub(crate) fn check_safe_write_target(
                     | "bat"
                     | "cmd"
                     | "ps1"
+                    | "ps2"
+                    | "psm1"
+                    | "psd1"
+                    | "psc1"
+                    | "psc2"
                     | "vbs"
                     | "vbe"
                     | "js"
@@ -83,8 +162,44 @@ pub(crate) fn check_safe_write_target(
                     | "scr"
                     | "com"
                     | "msi"
+                    | "msp"
+                    | "mst"
                     | "hta"
                     | "pif"
+                    | "lnk"
+                    | "url"
+                    | "scf"
+                    | "cpl"
+                    | "msc"
+                    | "reg"
+                    | "inf"
+                    | "sct"
+                    | "chm"
+                    | "ocx"
+                    | "sys"
+                    | "drv"
+                    | "jar"
+                    | "jnlp"
+                    | "py"
+                    | "pyw"
+                    | "rb"
+                    | "sh"
+                    | "bash"
+                    | "zsh"
+                    | "command"
+                    | "app"
+                    | "dmg"
+                    | "pkg"
+                    | "dylib"
+                    | "so"
+                    | "elf"
+                    | "run"
+                    | "desktop"
+                    | "appimage"
+                    | "ask"
+                    | "askc"
+                    | "askas"
+                    | "askpak"
             ) {
                 return Err(format!(
                     "Writing executable or script extension '.{}' is blocked in sandbox mode",
@@ -232,6 +347,9 @@ fn fs_list_dir(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
                 }
                 let entry = entry.map_err(|e| format!("fs.list_dir('{}'): {}", path, e))?;
                 let s = entry.file_name().to_string_lossy().to_string();
+                if vm.is_sandboxed() && s.eq_ignore_ascii_case("__askcache__") {
+                    continue;
+                }
                 seen_lower.insert(s.to_lowercase());
                 vm.charge_alloc(s.len().saturating_add(std::mem::size_of::<Value>()))?;
                 names.push(Value::from_str(s));
@@ -266,6 +384,9 @@ fn fs_list_dir(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         }
         let entry = entry.map_err(|e| format!("fs.list_dir('{}'): {}", path, e))?;
         let s = entry.file_name().to_string_lossy().to_string();
+        if vm.is_sandboxed() && s.eq_ignore_ascii_case("__askcache__") {
+            continue;
+        }
         vm.charge_alloc(s.len().saturating_add(std::mem::size_of::<Value>()))?;
         names.push(Value::from_str(s));
     }
@@ -426,7 +547,7 @@ fn fs_size(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     Ok(Value::Int(meta.len() as i64))
 }
 
-fn strip_verbatim(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
+pub(crate) fn strip_verbatim(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
     let s = path.to_string_lossy();
     #[cfg(windows)]
     if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
@@ -464,7 +585,15 @@ fn collect_glob(
         }
         let path = entry.path();
         if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
+                continue;
+            }
+            if vm.is_sandboxed()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("__askcache__"))
+            {
                 continue;
             }
             let rel = path.strip_prefix(base).unwrap_or(&path);
@@ -489,7 +618,26 @@ fn fs_glob(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("fs.glob() expects 1 string argument (pattern)".to_string());
     }
     let pattern = expect_str(&args[0], "glob")?;
-    let root = fs::canonicalize(vm.sandbox_root()).unwrap_or_else(|_| vm.sandbox_root().clone());
+    if vm.has_mounted_pak()
+        && vm.bundle_mode() == crate::bundle::BundleMode::Hermetic
+        && vm.is_sandboxed()
+        && vm.resolve_read_path(".").is_err()
+    {
+        let mut out = Vec::new();
+        for name in vm.pak_all_entry_names() {
+            if out.len() >= 5000 {
+                break;
+            }
+            if crate::modules::glob::glob_matches(pattern, &name) {
+                vm.charge_alloc(name.len().saturating_add(std::mem::size_of::<Value>()))?;
+                out.push(Value::from_str(name));
+            }
+        }
+        return Ok(Value::List(Rc::new(RefCell::new(out))));
+    }
+    let base_dir = vm.sandbox_root().clone();
+    let root_path = vm.resolve_read_path_from(&base_dir, ".")?;
+    let root = fs::canonicalize(&root_path).unwrap_or(root_path);
     let mut out = Vec::new();
     collect_glob(vm, &root, &root, pattern, &mut out, 0)?;
     Ok(Value::List(Rc::new(RefCell::new(out))))
@@ -574,7 +722,15 @@ fn handle_id(v: &Value, expected: &str, method: &str) -> Result<u64, String> {
     let Value::StructInstance(inst) = v else {
         return Err(format!("fs.{}() expects a {} handle", method, expected));
     };
-    if inst.def.name != expected {
+    let expected_ic_id = FS_STREAMS.with(|reg| {
+        let reg = reg.borrow();
+        if expected == "FsLineReader" {
+            reg.reader_def.ic_id
+        } else {
+            reg.writer_def.ic_id
+        }
+    });
+    if inst.def.ic_id != expected_ic_id {
         return Err(format!(
             "fs.{}() expects a {} handle, got '{}'",
             method, expected, inst.def.name
@@ -755,8 +911,10 @@ fn fs_open_lines(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     }
     let (id, def) = FS_STREAMS.with(|reg| {
         let mut reg = reg.borrow_mut();
-        let id = reg.next_id;
-        reg.next_id += 1;
+        let mut id = next_secure_handle_id(&mut reg.next_id);
+        while reg.readers.contains_key(&id) || reg.writers.contains_key(&id) {
+            id = next_secure_handle_id(&mut reg.next_id);
+        }
         reg.readers.insert(
             id,
             FsReaderHandle {
@@ -855,8 +1013,10 @@ fn fs_open_writer(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
 
     let (id, def) = FS_STREAMS.with(|reg| {
         let mut reg = reg.borrow_mut();
-        let id = reg.next_id;
-        reg.next_id += 1;
+        let mut id = next_secure_handle_id(&mut reg.next_id);
+        while reg.readers.contains_key(&id) || reg.writers.contains_key(&id) {
+            id = next_secure_handle_id(&mut reg.next_id);
+        }
         reg.writers.insert(
             id,
             FsWriterHandle {
@@ -1046,7 +1206,15 @@ fn walk_collect(
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&meta) {
+            continue;
+        }
+        if vm.is_sandboxed()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("__askcache__"))
+        {
             continue;
         }
         let check_target = strip_verbatim(&path);
@@ -1113,7 +1281,7 @@ fn fs_walk(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     };
     let dir_buf = vm.resolve_read_path(dir)?;
     let meta = fs::symlink_metadata(&dir_buf).map_err(|e| format!("fs.walk('{}'): {}", dir, e))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
         return Err(format!(
             "fs.walk('{}'): path is not a regular directory",
             dir
@@ -1141,15 +1309,19 @@ fn copy_dir_inner(
     }
     vm.check_timeout()?;
     vm.charge_work(1)?;
-    if let Ok(meta) = fs::symlink_metadata(dst) {
-        if meta.file_type().is_symlink() {
+    let raw_src_dir = strip_verbatim(src).into_owned();
+    vm.resolve_read_path(&raw_src_dir)?;
+    let raw_dst_dir = strip_verbatim(dst).into_owned();
+    let safe_dst = vm.resolve_write_path(&raw_dst_dir)?;
+    if let Ok(meta) = fs::symlink_metadata(&safe_dst) {
+        if is_symlink_or_reparse_point(&meta) {
             return Err(format!(
                 "fs.copy_dir(): refusing to traverse or overwrite symlink '{}'",
-                dst.display()
+                safe_dst.display()
             ));
         }
     }
-    fs::create_dir_all(dst).map_err(|e| format!("fs.copy_dir(): {}", e))?;
+    fs::create_dir_all(&safe_dst).map_err(|e| format!("fs.copy_dir(): {}", e))?;
     let rd = fs::read_dir(src).map_err(|e| format!("fs.copy_dir(): {}", e))?;
     let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
@@ -1158,13 +1330,24 @@ fn copy_dir_inner(
             Ok(m) => m,
             Err(_) => continue,
         };
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&meta) {
             continue;
         }
         let Some(fname) = entry_path.file_name() else {
             continue;
         };
-        let target = dst.join(fname);
+        if vm.is_sandboxed()
+            && fname
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("__askcache__"))
+        {
+            continue;
+        }
+        let raw_entry = strip_verbatim(&entry_path).into_owned();
+        if vm.resolve_read_path(&raw_entry).is_err() {
+            continue;
+        }
+        let target = safe_dst.join(fname);
         if meta.is_dir() {
             copy_dir_inner(
                 vm,
@@ -1218,7 +1401,7 @@ fn fs_copy_dir(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let src_buf = vm.resolve_read_path(src)?;
     let src_meta =
         fs::symlink_metadata(&src_buf).map_err(|e| format!("fs.copy_dir('{}'): {}", src, e))?;
-    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+    if is_symlink_or_reparse_point(&src_meta) || !src_meta.is_dir() {
         return Err(format!(
             "fs.copy_dir('{}'): source is not a regular directory",
             src
@@ -1250,8 +1433,10 @@ fn remove_dir_no_symlink(vm: &mut VM, dir: &std::path::Path, depth: usize) -> Re
     }
     vm.check_timeout()?;
     vm.charge_work(1)?;
+    let raw_dir = strip_verbatim(dir).into_owned();
+    vm.resolve_write_path(&raw_dir)?;
     let meta = fs::symlink_metadata(dir).map_err(|e| format!("fs.remove_dir(): {}", e))?;
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&meta) {
         return Err(format!(
             "fs.remove_dir(): refusing to traverse symlink '{}'",
             dir.display()
@@ -1267,7 +1452,7 @@ fn remove_dir_no_symlink(vm: &mut VM, dir: &std::path::Path, depth: usize) -> Re
     for entry in rd.flatten() {
         let p = entry.path();
         let em = fs::symlink_metadata(&p).map_err(|e| format!("fs.remove_dir(): {}", e))?;
-        if em.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&em) {
             fs::remove_file(&p)
                 .or_else(|_| fs::remove_dir(&p))
                 .map_err(|e| format!("fs.remove_dir(): {}", e))?;
@@ -1301,7 +1486,7 @@ fn fs_remove_dir(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let dir_buf = vm.resolve_write_link_or_path(dir)?;
     let meta =
         fs::symlink_metadata(&dir_buf).map_err(|e| format!("fs.remove_dir('{}'): {}", dir, e))?;
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&meta) {
         return Err(format!(
             "fs.remove_dir('{}'): refusing to remove symlink as directory",
             dir

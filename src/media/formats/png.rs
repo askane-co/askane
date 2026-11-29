@@ -412,30 +412,16 @@ pub fn decode_png(
         return Err(err_limit("Decoded PNG exceeds 64 MiB limit"));
     }
 
-    let trns_gray: Option<u8> = if prep.color_type == 0 && prep.trns.len() >= 2 {
-        let v = u16::from_be_bytes([prep.trns[0], prep.trns[1]]);
-        Some(if prep.bit_depth == 16 {
-            ((v as u32 + 128) >> 8).min(255) as u8
-        } else {
-            let max_v = ((1u16 << prep.bit_depth) - 1).max(1);
-            ((v.min(max_v) * 255 + (max_v / 2)) / max_v) as u8
-        })
+    let trns_gray_raw: Option<u16> = if prep.color_type == 0 && prep.trns.len() >= 2 {
+        Some(u16::from_be_bytes([prep.trns[0], prep.trns[1]]))
     } else {
         None
     };
-    let trns_rgb: Option<[u8; 3]> = if prep.color_type == 2 && prep.trns.len() >= 6 {
-        let cvt = |hi: u8, lo: u8| {
-            let v = u16::from_be_bytes([hi, lo]);
-            if prep.bit_depth == 16 {
-                ((v as u32 + 128) >> 8).min(255) as u8
-            } else {
-                lo
-            }
-        };
+    let trns_rgb_raw: Option<[u16; 3]> = if prep.color_type == 2 && prep.trns.len() >= 6 {
         Some([
-            cvt(prep.trns[0], prep.trns[1]),
-            cvt(prep.trns[2], prep.trns[3]),
-            cvt(prep.trns[4], prep.trns[5]),
+            u16::from_be_bytes([prep.trns[0], prep.trns[1]]),
+            u16::from_be_bytes([prep.trns[2], prep.trns[3]]),
+            u16::from_be_bytes([prep.trns[4], prep.trns[5]]),
         ])
     } else {
         None
@@ -471,7 +457,12 @@ pub fn decode_png(
                         if out_format == PixelFormat::R8 {
                             out[di] = gval;
                         } else {
-                            let a = if trns_gray == Some(gval) { 0 } else { 255 };
+                            let raw_sample = match prep.bit_depth {
+                                16 => u16::from_be_bytes([row[px * 2], row[px * 2 + 1]]),
+                                8 => row[px] as u16,
+                                _ => unpack_sub_byte(row, px, prep.bit_depth) as u16,
+                            };
+                            let a = if trns_gray_raw == Some(raw_sample) { 0 } else { 255 };
                             out[di] = gval;
                             out[di + 1] = gval;
                             out[di + 2] = gval;
@@ -486,7 +477,18 @@ pub fn decode_png(
                         out[di + 1] = g;
                         out[di + 2] = b;
                         if out_format == PixelFormat::Rgba8 {
-                            out[di + 3] = if trns_rgb == Some([r, g, b]) { 0 } else { 255 };
+                            let raw_rgb = if prep.bit_depth == 16 {
+                                let base = px * 6;
+                                [
+                                    u16::from_be_bytes([row[base], row[base + 1]]),
+                                    u16::from_be_bytes([row[base + 2], row[base + 3]]),
+                                    u16::from_be_bytes([row[base + 4], row[base + 5]]),
+                                ]
+                            } else {
+                                let base = px * 3;
+                                [row[base] as u16, row[base + 1] as u16, row[base + 2] as u16]
+                            };
+                            out[di + 3] = if trns_rgb_raw == Some(raw_rgb) { 0 } else { 255 };
                         }
                     }
                     3 => {

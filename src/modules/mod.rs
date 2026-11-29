@@ -14,7 +14,7 @@ mod csv;
 mod datetime;
 mod dialog;
 pub(crate) mod diff;
-mod fs;
+pub(crate) mod fs;
 pub(crate) mod gfx;
 mod glob;
 pub(crate) mod hash;
@@ -104,6 +104,8 @@ pub fn reset_runtime_state() {
     input::reset_state();
     ui::reset_state();
     kv::reset_state();
+    log::reset_state();
+    mem::reset_state();
     net::reset_state();
     ws::reset_state();
     procgen::reset_state();

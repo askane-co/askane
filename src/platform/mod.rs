@@ -187,7 +187,7 @@ pub fn probe_backends() -> BackendReport {
 
 #[cfg(target_os = "macos")]
 pub mod macos_clip {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -200,25 +200,39 @@ pub mod macos_clip {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("E_BACKEND_UNAVAILABLE: /usr/bin/pbpaste: {}", e))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "E_BACKEND_UNAVAILABLE: pbpaste stdout missing".to_string())?;
+        let reader = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+            let mut buf = Vec::new();
+            let mut limited = stdout.take((MAX_MAC_CLIP_BYTES + 1) as u64);
+            limited.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            Ok(buf)
+        });
         let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                if !status.success() {
-                    return Err("E_BACKEND_UNAVAILABLE: pbpaste failed".to_string());
-                }
-                let out = child.wait_with_output().map_err(|e| e.to_string())?;
-                if out.stdout.len() > MAX_MAC_CLIP_BYTES {
-                    return Err("Clipboard text exceeds 256 KiB safety limit".to_string());
-                }
-                return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+        let status = loop {
+            if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+                break st;
             }
             if Instant::now() > deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return Err("E_BACKEND_UNAVAILABLE: pbpaste timed out".to_string());
             }
             std::thread::sleep(Duration::from_millis(5));
+        };
+        let bytes = reader
+            .join()
+            .map_err(|_| "E_BACKEND_UNAVAILABLE: pbpaste reader thread failed".to_string())??;
+        if !status.success() {
+            return Err("E_BACKEND_UNAVAILABLE: pbpaste failed".to_string());
         }
+        if bytes.len() > MAX_MAC_CLIP_BYTES {
+            return Err("Clipboard text exceeds 256 KiB safety limit".to_string());
+        }
+        Ok(String::from_utf8_lossy(&bytes).to_string())
     }
 
     pub fn set_text(text: &str) -> Result<(), String> {
@@ -231,14 +245,16 @@ pub mod macos_clip {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("E_BACKEND_UNAVAILABLE: /usr/bin/pbcopy: {}", e))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| e.to_string())?;
-        }
+        let payload = text.as_bytes().to_vec();
+        let writer = child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || stdin.write_all(&payload).map_err(|e| e.to_string()))
+        });
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                if let Some(w) = writer {
+                    let _ = w.join();
+                }
                 if !status.success() {
                     return Err("E_BACKEND_UNAVAILABLE: pbcopy failed".to_string());
                 }
@@ -247,6 +263,9 @@ pub mod macos_clip {
             if Instant::now() > deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(w) = writer {
+                    let _ = w.join();
+                }
                 return Err("E_BACKEND_UNAVAILABLE: pbcopy timed out".to_string());
             }
             std::thread::sleep(Duration::from_millis(5));

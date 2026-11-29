@@ -142,9 +142,15 @@ fn dlg_info(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.len() != 2 {
         return Err("dialog.info() expects 2 string arguments (title, message)".to_string());
     }
+    let title = format!("{}", args[0]);
+    let message = format!("{}", args[1]);
+    if title.len() > 4096 || message.len() > 65536 {
+        return Err("dialog.info(): title or message exceeds size limit".to_string());
+    }
+    vm.charge_alloc(title.len().saturating_add(message.len()))?;
     #[cfg(windows)]
     {
-        win32_dlg::message_box(&format!("{}", args[0]), &format!("{}", args[1]), false);
+        win32_dlg::message_box(&title, &message, false);
         Ok(Value::Unit)
     }
     #[cfg(not(windows))]
@@ -158,13 +164,15 @@ fn dlg_confirm(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.len() != 2 {
         return Err("dialog.confirm() expects 2 string arguments (title, message)".to_string());
     }
+    let title = format!("{}", args[0]);
+    let message = format!("{}", args[1]);
+    if title.len() > 4096 || message.len() > 65536 {
+        return Err("dialog.confirm(): title or message exceeds size limit".to_string());
+    }
+    vm.charge_alloc(title.len().saturating_add(message.len()))?;
     #[cfg(windows)]
     {
-        Ok(Value::Bool(win32_dlg::message_box(
-            &format!("{}", args[0]),
-            &format!("{}", args[1]),
-            true,
-        )))
+        Ok(Value::Bool(win32_dlg::message_box(&title, &message, true)))
     }
     #[cfg(not(windows))]
     {

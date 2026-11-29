@@ -384,6 +384,7 @@ pub fn load_gltf_model(
 
     // Load buffers
     let mut buffers: Vec<Vec<u8>> = Vec::new();
+    let mut total_buf_bytes: usize = 0;
     if let Some(bufs_val) = root.get("buffers") {
         for (bi, bval) in as_list(bufs_val, "buffers")?.iter().enumerate() {
             let bd = as_dict(bval, "buffer")?;
@@ -392,7 +393,7 @@ pub fn load_gltf_model(
                     .ok_or_else(|| "E_MESH_CORRUPT: glTF buffer missing byteLength".to_string())?,
                 "buffer.byteLength",
             )?;
-            if decl_len > MAX_ASSET_BYTES {
+            if decl_len > MAX_ASSET_BYTES || total_buf_bytes.saturating_add(decl_len) > MAX_ASSET_BYTES {
                 return Err("E_MESH_LIMIT: glTF buffer declared byteLength exceeds 256 MiB".to_string());
             }
             let bytes = if let Some(uri_val) = bd.get("uri") {
@@ -400,6 +401,7 @@ pub fn load_gltf_model(
                     .as_str()
                     .ok_or_else(|| "E_MESH_CORRUPT: buffer.uri must be str".to_string())?;
                 if uri.starts_with("data:") {
+                    vm.charge_alloc(decl_len)?;
                     decode_data_uri(uri)?
                 } else {
                     let child = gltf_ref.join_relative(uri)?;
@@ -409,12 +411,17 @@ pub fn load_gltf_model(
                 let Some(bin) = bin_chunk else {
                     return Err("E_MESH_CORRUPT: glTF buffer[0] has no uri or GLB BIN chunk".to_string());
                 };
+                vm.charge_alloc(bin.len())?;
                 bin.to_vec()
             } else {
                 return Err(format!("E_MESH_CORRUPT: glTF buffer[{}] missing uri", bi));
             };
             if bytes.len() < decl_len {
                 return Err("E_MESH_CORRUPT: glTF buffer smaller than declared byteLength".to_string());
+            }
+            total_buf_bytes = total_buf_bytes.saturating_add(bytes.len());
+            if total_buf_bytes > MAX_ASSET_BYTES {
+                return Err("E_MESH_LIMIT: glTF cumulative buffer size exceeds 256 MiB".to_string());
             }
             buffers.push(bytes);
         }
@@ -709,6 +716,12 @@ pub fn load_gltf_model(
                     }
                     let dst_cols = colors.get_or_insert_with(|| vec![[1.0, 1.0, 1.0, 1.0]; base_v]);
                     let ccomps = elem_components(&cacc.acc_type)?;
+                    if ccomps != 3 && ccomps != 4 {
+                        return Err(format!(
+                            "E_MESH_CORRUPT: COLOR_0 must be VEC3 or VEC4, got '{}'",
+                            cacc.acc_type
+                        ));
+                    }
                     let cf32 = read_accessor_f32_vec(cacc, ccomps, &views, &buffers)?;
                     for c in cf32.chunks_exact(ccomps) {
                         let rgba = if ccomps == 4 {

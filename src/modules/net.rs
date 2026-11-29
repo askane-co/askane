@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,7 @@ use crate::value::{FastMap, StructDef, StructInstance, Value, new_dict_with_capa
 use crate::vm::VM;
 
 const MAX_NET_READ: usize = 16 * 1024 * 1024;
+const MAX_OPEN_HANDLES: usize = 256;
 const DEFAULT_ACCEPT_TIMEOUT_MS: u64 = 5000;
 const DEFAULT_IO_TIMEOUT_MS: u64 = 5000;
 
@@ -147,21 +148,62 @@ fn parse_timeout_arg(v: Option<&Value>, default_ms: u64, ctx: &str) -> Result<u6
     }
 }
 
-fn register_handle(handle: NetHandle) -> Value {
+fn parse_host_port<'a>(addr: &'a str, ctx: &str) -> Result<(&'a str, u16), String> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err(format!("{}: invalid IPv6 address '{}'", ctx, addr));
+        };
+        let Some(port_s) = tail.strip_prefix(':') else {
+            return Err(format!("{}: missing port in '{}'", ctx, addr));
+        };
+        let port = port_s
+            .parse::<u16>()
+            .map_err(|_| format!("{}: invalid port in '{}'", ctx, addr))?;
+        Ok((host, port))
+    } else {
+        let Some((host, port_s)) = addr.rsplit_once(':') else {
+            return Err(format!("{}: missing port in '{}'", ctx, addr));
+        };
+        if host.is_empty() || host.contains(':') {
+            return Err(format!("{}: invalid host in '{}'", ctx, addr));
+        }
+        let port = port_s
+            .parse::<u16>()
+            .map_err(|_| format!("{}: invalid port in '{}'", ctx, addr))?;
+        Ok((host, port))
+    }
+}
+
+fn clamp_timeout_ms(vm: &VM, timeout_ms: u64) -> u64 {
+    match vm.remaining_timeout_ms() {
+        Some(rem) => timeout_ms.min(rem.max(1)),
+        None => timeout_ms,
+    }
+}
+
+fn register_handle(handle: NetHandle) -> Result<Value, String> {
     NET_HANDLES.with(|reg| {
         let mut reg = reg.borrow_mut();
-        let id = reg.next_id;
-        reg.next_id += 1;
+        if reg.handles.len() >= MAX_OPEN_HANDLES {
+            return Err(format!(
+                "net: too many open handles (limit {})",
+                MAX_OPEN_HANDLES
+            ));
+        }
+        let mut id = crate::modules::fs::next_secure_handle_id(&mut reg.next_id);
+        while reg.handles.contains_key(&id) {
+            id = crate::modules::fs::next_secure_handle_id(&mut reg.next_id);
+        }
         let def = match &handle {
             NetHandle::TcpListener(_) => Rc::clone(&reg.listener_def),
             NetHandle::TcpStream(_) => Rc::clone(&reg.stream_def),
             NetHandle::UdpSocket(_) => Rc::clone(&reg.udp_def),
         };
         reg.handles.insert(id, handle);
-        Value::StructInstance(Rc::new(StructInstance {
+        Ok(Value::StructInstance(Rc::new(StructInstance {
             def,
             fields: RefCell::new(vec![Value::Int(id as i64)]),
-        }))
+        })))
     })
 }
 
@@ -177,7 +219,7 @@ fn net_tcp_listen(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("net.tcp_listen() set_nonblocking failed: {}", e))?;
-    Ok(register_handle(NetHandle::TcpListener(listener)))
+    register_handle(NetHandle::TcpListener(listener))
 }
 
 fn net_tcp_accept(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -185,7 +227,10 @@ fn net_tcp_accept(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("net.tcp_accept() expects (listener, [timeout_ms])".to_string());
     }
     let id = extract_id(&args[0], Some("TcpListener"), "net.tcp_accept()")?;
-    let timeout_ms = parse_timeout_arg(args.get(1), DEFAULT_ACCEPT_TIMEOUT_MS, "net.tcp_accept()")?;
+    let timeout_ms = clamp_timeout_ms(
+        vm,
+        parse_timeout_arg(args.get(1), DEFAULT_ACCEPT_TIMEOUT_MS, "net.tcp_accept()")?,
+    );
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
     loop {
@@ -204,7 +249,7 @@ fn net_tcp_accept(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         if let Some(stream) = accepted {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
             let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
-            return Ok(register_handle(NetHandle::TcpStream(stream)));
+            return register_handle(NetHandle::TcpStream(stream));
         }
         if Instant::now() >= deadline {
             return Ok(Value::Unit);
@@ -218,19 +263,18 @@ fn net_tcp_connect(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("net.tcp_connect() expects (host_port, [timeout_ms])".to_string());
     }
     let addr = expect_str(&args[0], "net.tcp_connect()")?;
-    vm.check_host_port(addr)?;
-    let timeout_ms = parse_timeout_arg(args.get(1), DEFAULT_IO_TIMEOUT_MS, "net.tcp_connect()")?;
+    let (host, port) = parse_host_port(addr, "net.tcp_connect()")?;
+    let timeout_ms = clamp_timeout_ms(
+        vm,
+        parse_timeout_arg(args.get(1), DEFAULT_IO_TIMEOUT_MS, "net.tcp_connect()")?,
+    );
     vm.charge_work(15)?;
-    let sock_addr = addr
-        .to_socket_addrs()
-        .map_err(|e| format!("net.tcp_connect() address resolution failed: {}", e))?
-        .next()
-        .ok_or_else(|| "net.tcp_connect(): no resolved socket address".to_string())?;
+    let sock_addr = vm.resolve_and_validate_addr(host, port)?;
     let stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(timeout_ms))
         .map_err(|e| format!("net.tcp_connect() failed: {}", e))?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
-    Ok(register_handle(NetHandle::TcpStream(stream)))
+    register_handle(NetHandle::TcpStream(stream))
 }
 
 fn net_send(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -244,10 +288,15 @@ fn net_send(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     }
     vm.charge_io(data.len())?;
     vm.charge_work((data.len() as u64) / 64 + 4)?;
+    let timeout_ms = clamp_timeout_ms(vm, DEFAULT_IO_TIMEOUT_MS);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
     let mut written = 0usize;
     while written < data.len() {
         vm.check_timeout()?;
+        if Instant::now() >= deadline {
+            return Err("net.send(): write timed out".to_string());
+        }
         let n = NET_HANDLES.with(|reg| {
             let mut reg = reg.borrow_mut();
             let Some(NetHandle::TcpStream(stream)) = reg.handles.get_mut(&id) else {
@@ -281,8 +330,11 @@ fn net_recv(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         Some(Value::Int(n)) if *n > 0 && *n <= MAX_NET_READ as i64 => *n as usize,
         _ => return Err("net.recv() max_bytes must be in 1..=16777216".to_string()),
     };
-    let timeout_ms = parse_timeout_arg(args.get(2), DEFAULT_IO_TIMEOUT_MS, "net.recv()")?;
-    vm.charge_alloc(max_bytes.min(65536))?;
+    let timeout_ms = clamp_timeout_ms(
+        vm,
+        parse_timeout_arg(args.get(2), DEFAULT_IO_TIMEOUT_MS, "net.recv()")?,
+    );
+    vm.charge_alloc(max_bytes)?;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut buf = vec![0u8; max_bytes];
 
@@ -336,7 +388,7 @@ fn net_udp_bind(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let sock =
         UdpSocket::bind(addr).map_err(|e| format!("net.udp_bind('{}') failed: {}", addr, e))?;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
-    Ok(register_handle(NetHandle::UdpSocket(sock)))
+    register_handle(NetHandle::UdpSocket(sock))
 }
 
 fn net_udp_send_to(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -345,7 +397,8 @@ fn net_udp_send_to(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     }
     let id = extract_id(&args[0], Some("UdpSocket"), "net.udp_send_to()")?;
     let addr = expect_str(&args[1], "net.udp_send_to()")?;
-    vm.check_host_port(addr)?;
+    let (host, port) = parse_host_port(addr, "net.udp_send_to()")?;
+    let sock_addr = vm.resolve_and_validate_addr(host, port)?;
     let data = args[2].as_bytes_cow("net.udp_send_to()")?;
     if data.len() > 65507 {
         return Err("net.udp_send_to(): datagram exceeds 65507 bytes".to_string());
@@ -356,7 +409,7 @@ fn net_udp_send_to(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         let Some(NetHandle::UdpSocket(sock)) = reg.handles.get(&id) else {
             return Err("net.udp_send_to(): socket is closed".to_string());
         };
-        sock.send_to(&data, addr)
+        sock.send_to(&data, sock_addr)
             .map_err(|e| format!("net.udp_send_to() failed: {}", e))
     })?;
     Ok(Value::Int(n as i64))
@@ -372,7 +425,10 @@ fn net_udp_recv_from(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         Some(Value::Int(n)) if *n > 0 && *n <= 65536 => *n as usize,
         _ => return Err("net.udp_recv_from() max_bytes must be in 1..=65536".to_string()),
     };
-    let timeout_ms = parse_timeout_arg(args.get(2), DEFAULT_IO_TIMEOUT_MS, "net.udp_recv_from()")?;
+    let timeout_ms = clamp_timeout_ms(
+        vm,
+        parse_timeout_arg(args.get(2), DEFAULT_IO_TIMEOUT_MS, "net.udp_recv_from()")?,
+    );
     vm.charge_alloc(max_bytes)?;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut buf = vec![0u8; max_bytes];

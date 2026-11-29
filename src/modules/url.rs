@@ -136,9 +136,24 @@ fn url_parse(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("url.parse() expects 1 string argument".to_string());
     }
     let raw = expect_str(&args[0], "parse")?;
+    if raw.len() > 8192
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err("url.parse(): invalid control, whitespace, or backslash character".to_string());
+    }
     let (scheme, rest) = raw
         .split_once("://")
         .ok_or_else(|| "url.parse(): missing '://' scheme".to_string())?;
+    if scheme.is_empty()
+        || !scheme.bytes().next().unwrap().is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return Err("url.parse(): invalid scheme".to_string());
+    }
     let (before_frag, fragment) = match rest.split_once('#') {
         Some((a, f)) => (a, Value::from_str(f)),
         None => (rest, Value::from_str("")),
@@ -152,21 +167,41 @@ fn url_parse(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         None => (before_query, "/".to_string()),
     };
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.is_empty() {
+        return Err("url.parse(): missing host".to_string());
+    }
     let (host, port) = if host_port.starts_with('[') {
         if let Some(end) = host_port.find(']') {
             let h = &host_port[..=end];
-            let p = host_port[end + 1..]
-                .strip_prefix(':')
-                .and_then(|s| s.parse::<i64>().ok());
+            let tail = &host_port[end + 1..];
+            let p = if tail.is_empty() {
+                None
+            } else if let Some(port_s) = tail.strip_prefix(':') {
+                let port_num = port_s
+                    .parse::<u16>()
+                    .map_err(|_| "url.parse(): invalid port".to_string())?;
+                if port_num == 0 {
+                    return Err("url.parse(): port must be 1..=65535".to_string());
+                }
+                Some(port_num as i64)
+            } else {
+                return Err("url.parse(): unexpected characters after IPv6 host".to_string());
+            };
             (h.to_string(), p)
         } else {
             return Err("url.parse(): invalid IPv6 host".to_string());
         }
     } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return Err("url.parse(): invalid host or unbracketed IPv6".to_string());
+        }
         let port_num = p
-            .parse::<i64>()
+            .parse::<u16>()
             .map_err(|_| "url.parse(): invalid port".to_string())?;
-        (h.to_string(), Some(port_num))
+        if port_num == 0 {
+            return Err("url.parse(): port must be 1..=65535".to_string());
+        }
+        (h.to_string(), Some(port_num as i64))
     } else {
         (host_port.to_string(), None)
     };

@@ -220,13 +220,16 @@ fn img_new(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     }
 
     let len = fmt.byte_len(w, h)?;
-    let mut pixels = vec![0u8; len];
-    if let Some(px) = fill_px {
-        let ch = fmt.channels();
-        for dst in pixels.chunks_exact_mut(ch) {
-            dst.copy_from_slice(&px[..ch]);
+    let pixels = vm.budget_core().with_temp_charge(len as u64, || {
+        let mut pixels = vec![0u8; len];
+        if let Some(px) = fill_px {
+            let ch = fmt.channels();
+            for dst in pixels.chunks_exact_mut(ch) {
+                dst.copy_from_slice(&px[..ch]);
+            }
         }
-    }
+        Ok(pixels)
+    })?;
     let im = MediaImage::from_vec(
         w,
         h,

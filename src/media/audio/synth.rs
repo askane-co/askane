@@ -216,7 +216,7 @@ pub fn synth_tone(
         if (i & 4095) == 0 {
             check_deadline(deadline)?;
         }
-        let p = (phase_q32 as f32) * (1.0 / 4_294_967_296.0);
+        let p = ((phase_q32 & 0xFFFF_FFFF) as f32) * (1.0 / 4_294_967_296.0);
         let raw = match opts.waveform {
             Waveform::Sine => lut_sin(p),
             Waveform::Square => {
@@ -379,6 +379,14 @@ pub fn from_samples_f32(
         return Err(err_bad_opt("sample array length does not match channel count"));
     }
     let frames = samples.len() / ch;
+    let raw_bytes = frames.saturating_mul(8);
+    if raw_bytes > MAX_SOUND_BYTES {
+        return Err(err_limit(format!(
+            "audio.from_samples() {} bytes exceeds {} byte limit",
+            raw_bytes, MAX_SOUND_BYTES
+        )));
+    }
+    let _tmp_guard = temp_budget_guard(budget_core, raw_bytes)?;
     let mut stereo = Vec::with_capacity(frames * 2);
     if ch == 1 {
         for &s in samples {

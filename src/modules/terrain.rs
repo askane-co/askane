@@ -234,29 +234,37 @@ fn terrain_from_image(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let w = im.width as usize;
     let h = im.height as usize;
     let cells = w.saturating_mul(h);
-    let mut heights = Vec::with_capacity(cells);
-    match im.format {
-        PixelFormat::R8 => {
-            for &v in im.data.iter() {
-                heights.push((v as f32 / 255.0) * height_scale);
-            }
-        }
-        PixelFormat::Rg8 => {
-            for px in im.data.chunks_exact(2) {
-                heights.push((px[0] as f32 / 255.0) * height_scale);
-            }
-        }
-        PixelFormat::Rgb8 => {
-            for px in im.data.chunks_exact(3) {
-                heights.push((px[0] as f32 / 255.0) * height_scale);
-            }
-        }
-        PixelFormat::Rgba8 => {
-            for px in im.data.chunks_exact(4) {
-                heights.push((px[0] as f32 / 255.0) * height_scale);
-            }
-        }
+    if cells > crate::scene::terrain::MAX_TERRAIN_CELLS {
+        return Err("E_TERRAIN_LIMIT: heightmap exceeds 4M cell limit".to_string());
     }
+    let heights = vm
+        .budget_core()
+        .with_temp_charge((cells as u64).saturating_mul(4), || {
+            let mut heights = Vec::with_capacity(cells);
+            match im.format {
+                PixelFormat::R8 => {
+                    for &v in im.data.iter() {
+                        heights.push((v as f32 / 255.0) * height_scale);
+                    }
+                }
+                PixelFormat::Rg8 => {
+                    for px in im.data.chunks_exact(2) {
+                        heights.push((px[0] as f32 / 255.0) * height_scale);
+                    }
+                }
+                PixelFormat::Rgb8 => {
+                    for px in im.data.chunks_exact(3) {
+                        heights.push((px[0] as f32 / 255.0) * height_scale);
+                    }
+                }
+                PixelFormat::Rgba8 => {
+                    for px in im.data.chunks_exact(4) {
+                        heights.push((px[0] as f32 / 255.0) * height_scale);
+                    }
+                }
+            }
+            Ok(heights)
+        })?;
     let hm = HeightMap::from_vec(w, h, cell_size, height_scale, heights, Some(vm.budget_core()))?;
     let id = HEIGHTMAPS.with(|b| b.borrow_mut().insert(Rc::new(hm), "HeightMap"))?;
     Ok(new_handle(&hm_def(), "HeightMap", id))
@@ -341,14 +349,23 @@ fn terrain_splat_from_image(vm: &mut VM, args: &[Value]) -> Result<Value, String
     let Value::Image(im) = &args[0] else {
         return Err("E_SPLAT_INVALID: terrain.splat_from_image() expects Image".to_string());
     };
-    let mut data = Vec::with_capacity((im.width as usize) * (im.height as usize) * 4);
-    for px in im.to_argb_u32_vec() {
-        let a = ((px >> 24) & 0xFF) as u8;
-        let r = ((px >> 16) & 0xFF) as u8;
-        let g = ((px >> 8) & 0xFF) as u8;
-        let b = (px & 0xFF) as u8;
-        data.extend_from_slice(&[r, g, b, a]);
+    let cells = (im.width as usize).saturating_mul(im.height as usize);
+    if cells > crate::scene::terrain::MAX_TERRAIN_CELLS {
+        return Err("E_SPLAT_LIMIT: splatmap exceeds 4M cell limit".to_string());
     }
+    let data = vm
+        .budget_core()
+        .with_temp_charge((cells as u64).saturating_mul(8), || {
+            let mut data = Vec::with_capacity(cells.saturating_mul(4));
+            for px in im.to_argb_u32_vec() {
+                let a = ((px >> 24) & 0xFF) as u8;
+                let r = ((px >> 16) & 0xFF) as u8;
+                let g = ((px >> 8) & 0xFF) as u8;
+                let b = (px & 0xFF) as u8;
+                data.extend_from_slice(&[r, g, b, a]);
+            }
+            Ok(data)
+        })?;
     let sm = SplatMap::new(im.width as usize, im.height as usize, data, Some(vm.budget_core()))?;
     let id = SPLATS.with(|b| b.borrow_mut().insert(Rc::new(sm), "SplatMap"))?;
     Ok(new_handle(&splat_def(), "SplatMap", id))

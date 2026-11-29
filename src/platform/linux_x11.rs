@@ -404,6 +404,7 @@ mod linux_client {
         pub wm_delete_atom: u32,
         next_id: u32,
         next_seq: u16,
+        pending_buf: Vec<u8>,
     }
 
     impl X11Session {
@@ -463,6 +464,7 @@ mod linux_client {
                 wm_delete_atom: 0,
                 next_id: 1,
                 next_seq: 1,
+                pending_buf: Vec::with_capacity(256),
             };
             let wid = sess.alloc_id();
             let gc = sess.alloc_id();
@@ -508,6 +510,28 @@ mod linux_client {
             // Set title via ChangeProperty(WM_NAME=39, STRING=31)
             sess.set_title(title)?;
 
+            // Intern WM_PROTOCOLS & WM_DELETE_WINDOW so window close button sends ClientMessage cleanly
+            if let (Ok(wm_protocols), Ok(wm_delete)) = (
+                sess.intern_atom("WM_PROTOCOLS"),
+                sess.intern_atom("WM_DELETE_WINDOW"),
+            ) {
+                if wm_protocols != 0 && wm_delete != 0 {
+                    sess.wm_delete_atom = wm_delete;
+                    let mut prop = Vec::with_capacity(28);
+                    prop.push(18); // ChangeProperty
+                    prop.push(0); // Replace
+                    prop.extend_from_slice(&7u16.to_le_bytes()); // 28 / 4
+                    prop.extend_from_slice(&wid.to_le_bytes());
+                    prop.extend_from_slice(&wm_protocols.to_le_bytes());
+                    prop.extend_from_slice(&4u32.to_le_bytes()); // ATOM = 4
+                    prop.push(32); // format 32-bit
+                    prop.extend_from_slice(&[0u8; 3]);
+                    prop.extend_from_slice(&1u32.to_le_bytes()); // 1 item
+                    prop.extend_from_slice(&wm_delete.to_le_bytes());
+                    let _ = sess.write_req(&prop);
+                }
+            }
+
             // MapWindow (opcode 8)
             let mut map = Vec::with_capacity(8);
             map.push(8);
@@ -525,6 +549,36 @@ mod linux_client {
             self.stream
                 .write_all(bytes)
                 .map_err(|e| format!("E_BACKEND_UNAVAILABLE: X11 write failed: {}", e))
+        }
+
+        fn intern_atom(&mut self, name: &str) -> Result<u32, String> {
+            let nbytes = name.as_bytes();
+            let pad = pad4(nbytes.len());
+            let total = 8 + nbytes.len() + pad;
+            let mut req = Vec::with_capacity(total);
+            req.push(16); // InternAtom
+            req.push(0); // only_if_exists = false
+            req.extend_from_slice(&((total / 4) as u16).to_le_bytes());
+            req.extend_from_slice(&(nbytes.len() as u16).to_le_bytes());
+            req.extend_from_slice(&0u16.to_le_bytes());
+            req.extend_from_slice(nbytes);
+            req.resize(total, 0);
+            self.write_req(&req)?;
+            let _ = self.stream.flush();
+            let mut pkt = [0u8; 32];
+            for _ in 0..16 {
+                self.stream
+                    .read_exact(&mut pkt)
+                    .map_err(|e| format!("E_BACKEND_UNAVAILABLE: X11 InternAtom reply: {}", e))?;
+                if pkt[0] == 1 {
+                    return Ok(u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]));
+                } else if pkt[0] == 0 {
+                    return Err("E_BACKEND_UNAVAILABLE: X11 InternAtom error".to_string());
+                } else {
+                    self.pending_buf.extend_from_slice(&pkt);
+                }
+            }
+            Ok(0)
         }
 
         pub fn set_title(&mut self, title: &str) -> Result<(), String> {
@@ -575,16 +629,29 @@ mod linux_client {
 
         pub fn poll_events(&mut self) -> Vec<X11Event> {
             let mut out = Vec::new();
-            let mut pkt = [0u8; 32];
+            let mut tmp = [0u8; 512];
             let _ = self.stream.set_nonblocking(true);
-            for _ in 0..64 {
-                match self.stream.read_exact(&mut pkt) {
-                    Ok(()) => out.push(decode_x11_event(&pkt, self.wm_delete_atom)),
+            for _ in 0..8 {
+                if self.pending_buf.len() >= 4096 {
+                    break;
+                }
+                match self.stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => self.pending_buf.extend_from_slice(&tmp[..n]),
                     Err(_) => break,
                 }
             }
             let _ = self.stream.set_nonblocking(false);
             let _ = self.stream.set_read_timeout(Some(Duration::from_millis(8)));
+            let full_packets = self.pending_buf.len() / 32;
+            for i in 0..full_packets {
+                let mut pkt = [0u8; 32];
+                pkt.copy_from_slice(&self.pending_buf[i * 32..(i + 1) * 32]);
+                out.push(decode_x11_event(&pkt, self.wm_delete_atom));
+            }
+            if full_packets > 0 {
+                self.pending_buf.drain(..full_packets * 32);
+            }
             out
         }
     }

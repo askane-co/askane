@@ -214,15 +214,21 @@ fn buffer_copy_from(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             } else {
                 s.len.saturating_sub(src_off)
             };
+            if src_off.checked_add(count).is_none_or(|end| end > s.len) {
+                return Err("buffer.copy_from(): source range out of bounds".to_string());
+            }
+            if dst_off.checked_add(count).is_none_or(|end| end > s.len) {
+                return Err("buffer.copy_from(): destination range out of bounds".to_string());
+            }
             let w = s.elem.width();
-            vm.charge_work(((count * w) as u64) / 64 + 1)?;
-            let needed_bytes = (count * w) as u64;
+            let byte_count = count
+                .checked_mul(w)
+                .ok_or_else(|| "buffer.copy_from(): size overflow".to_string())?;
+            vm.charge_work((byte_count as u64) / 64 + 1)?;
+            let needed_bytes = byte_count as u64;
             let copied = vm.budget_core().with_temp_charge(needed_bytes, || {
-                if src_off.saturating_add(count) > s.len {
-                    return Err("buffer.copy_from(): source range out of bounds".to_string());
-                }
                 let start_b = src_off * w;
-                let end_b = start_b + count * w;
+                let end_b = start_b + byte_count;
                 Ok(s.raw[start_b..end_b].to_vec())
             })?;
             (s.elem, count, copied)
@@ -236,9 +242,18 @@ fn buffer_copy_from(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         } else {
             src.len.saturating_sub(src_off)
         };
-        let w = src.elem.width();
-        vm.charge_work(((count * w) as u64) / 64 + 1)?;
+        if src_off.checked_add(count).is_none_or(|end| end > src.len) {
+            return Err("buffer.copy_from(): source range out of bounds".to_string());
+        }
         let mut dst = dst_rc.borrow_mut();
+        if dst_off.checked_add(count).is_none_or(|end| end > dst.len) {
+            return Err("buffer.copy_from(): destination range out of bounds".to_string());
+        }
+        let w = src.elem.width();
+        let byte_count = count
+            .checked_mul(w)
+            .ok_or_else(|| "buffer.copy_from(): size overflow".to_string())?;
+        vm.charge_work((byte_count as u64) / 64 + 1)?;
         dst.copy_range_from(dst_off, src.elem, &src.raw, src_off, count)?;
     }
     Ok(args[0].clone())
@@ -349,9 +364,9 @@ fn buffer_clone(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     }
     let src = expect_buf(&args[0], "clone")?.borrow();
     let byte_len = src.byte_len();
+    vm.charge_work((byte_len as u64) / 64 + 1)?;
     let core = Arc::clone(vm.budget_core());
     core.charge_alloc(byte_len as u64)?;
-    vm.charge_work((byte_len as u64) / 64 + 1)?;
     let cloned = BufData::from_raw(src.elem, src.raw.clone(), byte_len, Some(Arc::downgrade(&core)))?;
     Ok(Value::Buffer(Rc::new(RefCell::new(cloned))))
 }
@@ -394,9 +409,9 @@ fn buffer_from_bytes(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         ));
     }
     let byte_len = raw.len();
+    vm.charge_work((byte_len as u64) / 64 + 1)?;
     let core = Arc::clone(vm.budget_core());
     core.charge_alloc(byte_len as u64)?;
-    vm.charge_work((byte_len as u64) / 64 + 1)?;
     let buf = BufData::from_raw(
         elem,
         raw.into_owned(),

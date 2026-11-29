@@ -294,6 +294,15 @@ impl Model {
                         MAX_MESH_VERTICES
                     ));
                 }
+                if (indices.len() + count) / 3 > MAX_MESH_TRIS {
+                    return Err(format!(
+                        "E_MESH_LIMIT: flattened mesh exceeds {} triangles",
+                        MAX_MESH_TRIS
+                    ));
+                }
+                if mesh.colors.is_some() && colors.is_none() {
+                    colors = Some(vec![[1.0, 1.0, 1.0, 1.0]; base_v as usize]);
+                }
                 for vi in 0..mesh.positions.len() {
                     let wp = world_mat.transform_point3(Vec3::from_array(mesh.positions[vi]));
                     let wn = world_mat
@@ -302,9 +311,12 @@ impl Model {
                     positions.push(wp.to_array());
                     normals.push(wn.to_array());
                     uvs.push(mesh.uvs[vi]);
-                    if let Some(src_cols) = &mesh.colors {
-                        let dst_cols = colors.get_or_insert_with(Vec::new);
-                        dst_cols.push(src_cols[vi]);
+                    if let Some(dst_cols) = colors.as_mut() {
+                        if let Some(src_cols) = &mesh.colors {
+                            dst_cols.push(src_cols[vi]);
+                        } else {
+                            dst_cols.push([1.0, 1.0, 1.0, 1.0]);
+                        }
                     }
                 }
                 for &idx in &mesh.indices[first..first + count] {

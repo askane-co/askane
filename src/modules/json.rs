@@ -15,7 +15,7 @@ pub fn module() -> Value {
     )
 }
 
-fn json_parse(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn json_parse(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.len() != 1 {
         return Err("json.parse() expects 1 argument (json_str)".to_string());
     }
@@ -28,7 +28,20 @@ fn json_parse(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             ));
         }
     };
-    let mut parser = JsonParser::new(raw);
+    if raw.len() > 32 * 1024 * 1024 {
+        return Err("json.parse(): input exceeds 32 MiB limit".to_string());
+    }
+    vm.charge_work((raw.len() as u64) / 32 + 1)?;
+    let budget = std::sync::Arc::clone(vm.budget_core());
+    let deadline = || vm.check_timeout();
+    let mut parser = JsonParser::with_limits_and_budget(
+        raw,
+        4_000_000,
+        MAX_JSON_DEPTH,
+        32 * 1024 * 1024,
+        Some(&deadline),
+        Some(budget),
+    );
     let val = parser.parse_value()?;
     parser.skip_ws();
     if !parser.is_eof() {
@@ -37,23 +50,74 @@ fn json_parse(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     Ok(val)
 }
 
-fn json_stringify(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
-    if args.len() != 1 {
-        return Err("json.stringify() expects 1 argument".to_string());
+fn json_stringify(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.is_empty() || args.len() > 2 {
+        return Err("json.stringify() expects 1 or 2 arguments (value, [pretty])".to_string());
     }
+    let indent_step: usize = match args.get(1) {
+        None | Some(Value::Unit) | Some(Value::Bool(false)) => 0,
+        Some(Value::Bool(true)) => 2,
+        Some(Value::Int(n)) if *n >= 0 && *n <= 8 => *n as usize,
+        Some(other) => {
+            return Err(format!(
+                "json.stringify() pretty argument must be bool or int 0..=8, got '{}'",
+                other.type_name()
+            ));
+        }
+    };
     let mut out = String::with_capacity(64);
     let mut seen = HashSet::new();
-    stringify_value(&args[0], &mut out, &mut seen)?;
+    let mut charged = 0usize;
+    let mut steps = 0usize;
+    stringify_value(
+        vm,
+        &args[0],
+        &mut out,
+        &mut seen,
+        &mut charged,
+        &mut steps,
+        indent_step,
+        0,
+    )?;
+    let rem = out.len().saturating_sub(charged);
+    if rem > 0 {
+        vm.charge_alloc(rem)?;
+    }
     Ok(Value::from_str(out))
 }
 
-fn stringify_value(val: &Value, out: &mut String, seen: &mut HashSet<usize>) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn stringify_value(
+    vm: &mut VM,
+    val: &Value,
+    out: &mut String,
+    seen: &mut HashSet<usize>,
+    charged: &mut usize,
+    steps: &mut usize,
+    indent_step: usize,
+    depth: usize,
+) -> Result<(), String> {
     if seen.len() >= 64 {
         return Err("json.stringify(): maximum nesting depth exceeded".to_string());
     }
     if out.len() > 32 * 1024 * 1024 {
         return Err("json.stringify(): output size limit exceeded".to_string());
     }
+    *steps += 1;
+    if (*steps & 1023) == 0 {
+        vm.check_timeout()?;
+        vm.charge_work(128)?;
+    }
+    let delta = out.len().saturating_sub(*charged);
+    if delta >= 4096 {
+        vm.charge_alloc(delta)?;
+        *charged = out.len();
+    }
+    let push_indent = |buf: &mut String, spaces: usize| {
+        for _ in 0..spaces {
+            buf.push(' ');
+        }
+    };
     match val {
         Value::Unit => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -77,15 +141,39 @@ fn stringify_value(val: &Value, out: &mut String, seen: &mut HashSet<usize>) -> 
             if !seen.insert(ptr) {
                 return Err("json.stringify(): circular reference in list".to_string());
             }
-            out.push('[');
             let items = list.borrow();
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
+            if items.is_empty() {
+                out.push_str("[]");
+            } else {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if indent_step > 0 {
+                        out.push('\n');
+                        push_indent(out, (depth + 1) * indent_step);
+                    }
+                    if let Err(e) = stringify_value(
+                        vm,
+                        item,
+                        out,
+                        seen,
+                        charged,
+                        steps,
+                        indent_step,
+                        depth + 1,
+                    ) {
+                        seen.remove(&ptr);
+                        return Err(e);
+                    }
                 }
-                stringify_value(item, out, seen)?;
+                if indent_step > 0 {
+                    out.push('\n');
+                    push_indent(out, depth * indent_step);
+                }
+                out.push(']');
             }
-            out.push(']');
             seen.remove(&ptr);
         }
         Value::Dict(dict) => {
@@ -93,17 +181,47 @@ fn stringify_value(val: &Value, out: &mut String, seen: &mut HashSet<usize>) -> 
             if !seen.insert(ptr) {
                 return Err("json.stringify(): circular reference in dict".to_string());
             }
-            out.push('{');
             let map = dict.borrow();
-            for (i, (k, v)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
+            if map.is_empty() {
+                out.push_str("{}");
+            } else {
+                out.push('{');
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for (i, k) in keys.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if indent_step > 0 {
+                        out.push('\n');
+                        push_indent(out, (depth + 1) * indent_step);
+                    }
+                    write_json_string(k, out);
+                    if indent_step > 0 {
+                        out.push_str(": ");
+                    } else {
+                        out.push(':');
+                    }
+                    if let Err(e) = stringify_value(
+                        vm,
+                        &map[*k],
+                        out,
+                        seen,
+                        charged,
+                        steps,
+                        indent_step,
+                        depth + 1,
+                    ) {
+                        seen.remove(&ptr);
+                        return Err(e);
+                    }
                 }
-                write_json_string(k, out);
-                out.push(':');
-                stringify_value(v, out, seen)?;
+                if indent_step > 0 {
+                    out.push('\n');
+                    push_indent(out, depth * indent_step);
+                }
+                out.push('}');
             }
-            out.push('}');
             seen.remove(&ptr);
         }
         Value::StructInstance(inst) => {
@@ -111,17 +229,45 @@ fn stringify_value(val: &Value, out: &mut String, seen: &mut HashSet<usize>) -> 
             if !seen.insert(ptr) {
                 return Err("json.stringify(): circular reference in struct".to_string());
             }
-            out.push('{');
             let vals = inst.fields.borrow();
-            for (i, (k, v)) in inst.def.field_names.iter().zip(vals.iter()).enumerate() {
-                if i > 0 {
-                    out.push(',');
+            if inst.def.field_names.is_empty() {
+                out.push_str("{}");
+            } else {
+                out.push('{');
+                for (i, (k, v)) in inst.def.field_names.iter().zip(vals.iter()).enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if indent_step > 0 {
+                        out.push('\n');
+                        push_indent(out, (depth + 1) * indent_step);
+                    }
+                    write_json_string(k, out);
+                    if indent_step > 0 {
+                        out.push_str(": ");
+                    } else {
+                        out.push(':');
+                    }
+                    if let Err(e) = stringify_value(
+                        vm,
+                        v,
+                        out,
+                        seen,
+                        charged,
+                        steps,
+                        indent_step,
+                        depth + 1,
+                    ) {
+                        seen.remove(&ptr);
+                        return Err(e);
+                    }
                 }
-                write_json_string(k, out);
-                out.push(':');
-                stringify_value(v, out, seen)?;
+                if indent_step > 0 {
+                    out.push('\n');
+                    push_indent(out, depth * indent_step);
+                }
+                out.push('}');
             }
-            out.push('}');
             seen.remove(&ptr);
         }
         other => {
@@ -209,20 +355,29 @@ struct JsonParser<'a> {
     max_nodes: usize,
     max_scalar_bytes: usize,
     deadline: Option<&'a dyn Fn() -> Result<(), String>>,
+    budget: Option<std::sync::Arc<crate::budget::BudgetCore>>,
+    pending_alloc: usize,
     intern_cache: FastMap<&'a str, Rc<String>>,
 }
 
 impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self::with_limits(input, usize::MAX, MAX_JSON_DEPTH, usize::MAX, None)
-    }
-
     fn with_limits(
         input: &'a str,
         max_nodes: usize,
         max_depth: usize,
         max_scalar_bytes: usize,
         deadline: Option<&'a dyn Fn() -> Result<(), String>>,
+    ) -> Self {
+        Self::with_limits_and_budget(input, max_nodes, max_depth, max_scalar_bytes, deadline, None)
+    }
+
+    fn with_limits_and_budget(
+        input: &'a str,
+        max_nodes: usize,
+        max_depth: usize,
+        max_scalar_bytes: usize,
+        deadline: Option<&'a dyn Fn() -> Result<(), String>>,
+        budget: Option<std::sync::Arc<crate::budget::BudgetCore>>,
     ) -> Self {
         Self {
             bytes: input.as_bytes(),
@@ -233,8 +388,22 @@ impl<'a> JsonParser<'a> {
             max_nodes,
             max_scalar_bytes,
             deadline,
+            budget,
+            pending_alloc: 0,
             intern_cache: HashMap::with_hasher(FxBuildHasher),
         }
+    }
+
+    fn charge_alloc(&mut self, bytes: usize) -> Result<(), String> {
+        if let Some(ref b) = self.budget {
+            self.pending_alloc = self.pending_alloc.saturating_add(bytes);
+            if self.pending_alloc >= 4096 {
+                let amt = self.pending_alloc as u64;
+                self.pending_alloc = 0;
+                b.charge_alloc(amt)?;
+            }
+        }
+        Ok(())
     }
 
     #[inline(always)]
@@ -284,6 +453,7 @@ impl<'a> JsonParser<'a> {
                 self.max_nodes
             ));
         }
+        self.charge_alloc(std::mem::size_of::<Value>())?;
         if (self.nodes & 4095) == 0 {
             if let Some(check) = self.deadline {
                 check()?;
@@ -312,6 +482,7 @@ impl<'a> JsonParser<'a> {
                         self.max_scalar_bytes
                     ));
                 }
+                self.charge_alloc(s.len())?;
                 Ok(Value::Str(self.intern_str(s)))
             }
             b'[' => self.parse_array(),
@@ -524,11 +695,24 @@ impl<'a> JsonParser<'a> {
             } else if b < 0x80 {
                 out.push(b as char);
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos - 1..])
+                let char_start = self.pos - 1;
+                let max_end = (char_start + 4).min(self.bytes.len());
+                let ch_len = if (b & 0xE0) == 0xC0 {
+                    2
+                } else if (b & 0xF0) == 0xE0 {
+                    3
+                } else if (b & 0xF8) == 0xF0 {
+                    4
+                } else {
+                    return Err("json.parse(): invalid UTF-8".to_string());
+                };
+                if char_start + ch_len > max_end {
+                    return Err("json.parse(): invalid UTF-8".to_string());
+                }
+                let seg = std::str::from_utf8(&self.bytes[char_start..char_start + ch_len])
                     .map_err(|_| "json.parse(): invalid UTF-8".to_string())?;
-                let ch = rest.chars().next().unwrap();
-                out.push(ch);
-                self.pos += ch.len_utf8() - 1;
+                out.push_str(seg);
+                self.pos = char_start + ch_len;
             }
         }
         Err("json.parse(): unterminated string".to_string())

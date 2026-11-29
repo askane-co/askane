@@ -3,7 +3,7 @@
 
   <h1>
     <img src="docs/logo.png" alt="Askane Logo" width="38" height="38" align="absmiddle" />
-    &nbsp;Askane (v0.20.0)
+    &nbsp;Askane (v0.20.1)
   </h1>
 
   <p>
@@ -55,7 +55,7 @@
 
 **Fastest way (Windows, no Rust required):**
 
-1. [Download `askane.exe` (7.2 MiB single binary)](https://github.com/askane-co/askane/releases/latest/download/askane.exe) from the [latest release](https://github.com/askane-co/askane/releases/latest).
+1. [Download `askane.exe` (7.5 MiB single binary)](https://github.com/askane-co/askane/releases/latest/download/askane.exe) from the [latest release](https://github.com/askane-co/askane/releases/latest).
 2. Launch the **Askane Studio v2** GUI editor, open the REPL, or associate `.ask` files for 1-click launch:
 
 ```powershell
@@ -88,7 +88,7 @@ Everything in the repository is organized for one-click browsing:
 | `docs/` | Full language specification ([`SYNTAX.md`](docs/SYNTAX.md)) & visual assets | [Browse docs](docs/README.md) |
 | `src/` | Compiler, bytecode VM, Studio v2 GUI, and 63 zero-crate stdlib modules | [Codebase tour](src/README.md) |
 | `bench/` | 5-suite benchmark comparing Askane VM against Python and Node.js | [Benchmark suite](bench/README.md) |
-| `ROADMAP.md` | Released history through `0.20.0` and upcoming `0.21.0` (rasterizer, fonts) -> `0.22.0` (`gfx3d`) plan | [View roadmap](ROADMAP.md) |
+| `ROADMAP.md` | Released history through `0.20.1` and upcoming `0.21.0` (rasterizer, fonts) -> `0.22.0` (`gfx3d`) plan | [View roadmap](ROADMAP.md) |
 | `SECURITY_AUDIT.md` | Sandbox threat model, capability flags, and security findings | [Read audit](SECURITY_AUDIT.md) |
 | `LICENSE` | MIT License (`askane-co`) | [Read license](LICENSE) |
 
@@ -97,7 +97,7 @@ Everything in the repository is organized for one-click browsing:
 - **Single standalone binary**: lexer, AST parser, bytecode compiler, fast 16-byte `Value` / `TypedBuffer` stack VM (`execute_fast`) with `BudgetCore` metering, and 63 standard modules in pure Rust with zero Cargo dependencies.
 - **Expression-first syntax**: `{ ... }` blocks, `if`/`else`, `match`, pipelines (`|>`, `|?>`, `|*>`, `|>=`, `_`), inline `recover`, tagged templates (`log"..."`, `sql"..."`), `struct`, `set`, `bytes`, and built-in `spec` tests.
 - **Media, 2D/3D assets & HAL**: built-in image codecs (`PNG`/`BMP`/`TGA`/`QOI`/`GIF`/`JPEG`), multi-channel `audio` mixer, `.obj`/`.gltf` `mesh`, `tiled`, `terrain`, `nav`, `lighting`, `postfx`, and `scene` loop, backed by Windows (Win32/WinHTTP/waveOut) and Linux (X11/OpenSSL/ALSA) HAL backends.
-- **Sandbox, contracts & bundles**: default-deny permissions for network, filesystem outside root, multi-channel audio, env, args, clipboard, global input, and process execution, plus `needs` declarations, `sandbox { ... }` privilege attenuation, and signed/hashed `ASKANE-PAK` single-file bundles (`--bundle`, `--embed`, `--bundle-mode=hermetic|overlay`).
+- **Sandbox, contracts & bundles**: default-deny permissions for network (with private/loopback SSRF blocking unless explicitly allowlisted), canonicalized filesystem outside root (blocking NTFS junction/symlink escapes), multi-channel audio, env, args, clipboard, global input, and process execution, plus `needs` declarations, `sandbox { ... }` privilege and hook attenuation, opaque handle IDs, and SHA-256 hashed `ASKANE-PAK` single-file bundles (`--bundle`, `--embed`, `--bundle-mode=hermetic|overlay`).
 - **Built-in tooling**: multiline REPL, `.askc` bytecode cache (`--no-cache`, cleaned via `askane clean`), `askane check [--diagnostic-format=json]` with compile-time asset audit (`E0565`, `W0501`/`W0502`), `askane lsp` stdio JSON-RPC language server, `askane --explain E0401`, `askane info`, `askane doctor`, `askane modules`, `askane bundle`, `askane fmt [--check] [--diff] [--stdin]`, `askane test [--deterministic] [--update-snapshots] [--filter=<pattern>]`, `askane permissions`, `askane init [--template app|game]`, `askane setup`, benchmark suite (`bench/`), and Windows Askane Studio v2 (`--gui`).
 
 ## How It Works Under the Hood
@@ -161,8 +161,8 @@ spec "player mana stays non-negative" {
 <details>
 <summary><strong>Global built-in functions (I/O, collections, types, checked arithmetic)</strong></summary>
 
-- **I/O:** `print(...)`, `println(...)`, `read_line()`
-- **Collections & Strings:** `len(x)`, `push(list, val)`, `pop(list)`, `range(end)` / `range(start, end)`, `keys(dict)`, `values(dict)`, `entries(dict)`, `get(dict, key, [default])`, `remove(collection, key_or_idx)`, `sort(list)`, `reverse(list_or_str)`, `unique(list)`, `flatten(list)`, `chunk(list, size)`, `sum(seq)`, `has(dict, key)`, `first(seq)`, `last(seq)`, `is_empty(seq)`
+- **I/O:** `print(...)`, `println(...)`, `eprint(...)`, `eprintln(...)`, `read_line()`, `read_line_opt()`, `stdin_read_all()`, `stdin_read_bytes()`
+- **Collections & Strings:** `len(x)`, `push(list, val)`, `pop(list)`, `range(end)` / `range(start, end)`, `keys(dict)`, `values(dict)`, `entries(dict)`, `get(dict, key, [default])`, `remove(collection, key_or_idx)`, `sort(list)`, `reverse(list_or_str)`, `unique(list)`, `flatten(list)`, `chunk(list, size)`, `sum(seq)`, `has(dict_or_set, key)`, `first(seq)`, `last(seq)`, `is_empty(seq)`
 - **Higher-order & Sequences:** `map(seq, fn)`, `filter(seq, fn)`, `reduce(seq, init, fn)`, `enumerate(seq)`, `zip(a, b)`, `take(seq, n)`, `skip(seq, n)`, `any(seq, fn)`, `all(seq, fn)`, `find(seq, fn)`, `find_index(seq, pred)`, `count(seq, pred)`, `partition(seq, pred)`, `flat_map(seq, fn)`, `take_while(seq, pred)`, `drop_while(seq, pred)`, `zip_longest(a, b, [fill])`, `min_by(seq, key_fn)`, `max_by(seq, key_fn)`
 - **Conversions, Arithmetic & Types:** `str(x)`, `repr(x)`, `int(x)`, `try_int(x)`, `float(x)`, `try_float(x)`, `type_of(x)`, `is_same(a, b)`, `is_unit(x)`, `is_int(x)`, `is_float(x)`, `is_bool(x)`, `is_str(x)`, `is_bytes(x)`, `is_list(x)`, `is_dict(x)`, `is_set(x)`, `is_fn(x)`, `checked_add(a, b)`, `checked_sub(a, b)`, `checked_mul(a, b)`, `wrapping_add(a, b)`, `wrapping_sub(a, b)`, `wrapping_mul(a, b)`, `clock()`
 
@@ -178,7 +178,7 @@ spec "player mana stays non-negative" {
 - [`base64`](src/modules/base64.rs): Standard and URL-safe Base64 encoding and decoding — `encode`, `decode`, `decode_bytes`, `encode_url`, `decode_url`, `decode_url_bytes`
 - [`binary`](src/modules/binary.rs): Binary struct pack/unpack and typed integer/float codecs — `pack`, `unpack`, `read_u16_le`, `read_u16_be`, `read_u32_le`, `read_u32_be`, `read_i32_le`, `read_i32_be`, `read_i64_le`, `read_i64_be`, `read_f32_le`, `read_f32_be`, `read_f64_le`, `read_f64_be`, `write_u16_le`, `write_u16_be`, `write_u32_le`, `write_u32_be`, `write_i64_le`, `write_i64_be`, `write_f32_le`, `write_f64_le`
 - [`buffer`](src/modules/buffer.rs): Typed binary buffers (u8/i32/u32/f32) with safe element views and BudgetCore tracking — `new`, `len`, `byte_len`, `elem_type`, `get`, `set`, `fill`, `fill_rgba`, `blit`, `copy_from`, `slice`, `clone`, `as_bytes`, `from_bytes`
-- [`bytes`](src/modules/bytes.rs): Byte buffer conversions and zero-allocation helpers — `from_utf8`, `from_utf8_lossy`, `to_utf8`, `from_str`, `from_list`, `to_list`, `zeros`
+- [`bytes`](src/modules/bytes.rs): Byte buffer conversions and zero-allocation helpers — `encode_utf8`, `decode_utf8`, `decode_utf8_lossy`, `from_utf8`, `from_utf8_lossy`, `to_utf8`, `from_str`, `from_list`, `to_list`, `zeros`
 - [`channel`](src/modules/task.rs): Bounded MPSC channels with cooperative deadlock detection — `bounded`, `send`, `try_send`, `recv`, `try_recv`, `close`, `len`, `is_closed`
 - [`cli`](src/modules/cli.rs): Command-line flags & positional arguments parser — `parse`, `has_flag`
 - [`clipboard`](src/modules/clipboard.rs) (windows, macos): Desktop clipboard text read/write via Win32 or pbcopy/pbpaste (requires --allow-clipboard) — `get_text`, `set_text`
@@ -197,7 +197,7 @@ spec "player mana stays non-negative" {
 - [`hash`](src/modules/hash.rs): Non-keyed hashes: SHA-256, CRC32, FNV-1a — `sha256`, `crc32`, `fnv1a`
 - [`hex`](src/modules/hex.rs): Hexadecimal byte encoding and decoding — `encode`, `decode`
 - [`html`](src/modules/html.rs): HTML parser, selector, text extraction & escaping — `escape`, `unescape`, `parse`, `select`, `text`
-- [`http`](src/modules/http.rs) (windows, linux): HTTPS client via WinHTTP (Windows) or OpenSSL dlopen (Linux, requires --allow-net) — `get`, `post`
+- [`http`](src/modules/http.rs) (windows, linux): HTTPS client via WinHTTP (Windows) or OpenSSL dlopen (Linux, requires --allow-net) — `get`, `post`, `request`
 - [`image`](src/modules/image.rs): Safe image decoding, pixel formats, color ops, mipmaps, atlases & textures — `new`, `from_bytes`, `decode`, `load`, `info`, `meta`, `digest`, `width`, `height`, `format`, `color_space`, `frame_count`, `frame`, `get_pixel`, `to_bytes`, `convert`, `to_linear`, `to_srgb`, `premultiply`, `crop`, `resize`, `flip`, `flip_x`, `flip_y`, `rotate`, `mipmaps`, `mip_count`, `mip_level`, `mip_digest`, `height_to_normal`, `texture`, `sample`, `atlas`, `atlas_from_paths`, `sprite_frame`
 - [`ini`](src/modules/ini.rs): INI configuration parser and writer — `parse`, `stringify`
 - [`input`](src/modules/input.rs) (windows): Global key/mouse polling and hotkeys (requires --allow-input) — `vk_code`, `key_name`, `key_down`, `key_pressed`, `hotkey`, `mouse_down`, `mouse_pos`
@@ -218,13 +218,13 @@ spec "player mana stays non-negative" {
 - [`process`](src/modules/process.rs): Subprocess execution in bounded sandbox (requires --allow-exec) — `run`
 - [`procgen`](src/modules/procgen.rs): Deterministic fixed-point 2D noise, FBM heightmaps, normal maps & procedural patterns — `seed`, `hash2d`, `noise2d`, `perlin2`, `worley2`, `fbm2d`, `heightmap`, `normal_map`, `checker`, `cellular`, `scatter`
 - [`random`](src/modules/random.rs): Deterministic PRNG and OS CSPRNG (crypto_int, crypto_bytes) — `seed`, `int`, `float`, `bool`, `choice`, `shuffle`, `crypto_int`, `crypto_bytes`
-- [`regex`](src/modules/regex.rs): Step-bounded regular expression engine — `is_match`, `find`, `find_all`, `replace`
+- [`regex`](src/modules/regex.rs): Step-bounded regular expression engine — `is_match`, `find`, `find_all`, `captures`, `replace`
 - [`scene`](src/modules/scene.rs): Unified scene assembly, terrain snapping & depth-tested drawing — `assemble`, `info`, `stats`, `entities`, `draw`, `close`, `free`
 - [`signal`](src/modules/signal.rs): Reactive signal state cells with on change observers — `new`, `of`, `get`, `set`, `update`, `watch`, `unwatch`, `unwatch_all`
 - [`strings`](src/modules/strings.rs): UTF-8 string utilities (split, trim, replace, slice, byte_len, truncate_utf8) — `split`, `trim`, `trim_start`, `trim_end`, `replace`, `contains`, `starts_with`, `ends_with`, `upper`, `lower`, `find`, `repeat`, `lines`, `pad_start`, `pad_end`, `slice`, `join`, `byte_len`, `eq_ignore_case`, `contains_ignore_case`, `strip_prefix`, `strip_suffix`, `split_once`, `rsplit_once`, `truncate_utf8`
 - [`sys`](src/modules/sys.rs): CLI args, env vars, backend probes, process exit, budget & sleep — `args`, `env`, `exit`, `os`, `arch`, `sleep`, `budget`, `backends`
 - [`task`](src/modules/task.rs): Cooperative green tasks (spawn, yield_now, sleep, join, select, timeout) — `spawn`, `yield_now`, `sleep`, `join`, `is_done`, `select`, `timeout`
-- [`term`](src/modules/term.rs): ANSI terminal styling helpers — `red`, `green`, `yellow`, `cyan`, `bold`, `clear`
+- [`term`](src/modules/term.rs): ANSI terminal styling helpers — `red`, `green`, `yellow`, `cyan`, `bold`, `clear`, `is_tty`
 - [`terrain`](src/modules/terrain.rs): Heightmaps (.r16/PNG), normals, slopes, Mode7 & splatmaps — `load`, `from_image`, `info`, `height`, `height_at`, `normal`, `normal_at`, `slope`, `to_solid`, `to_mesh`, `splat_from_image`, `splat_weights`, `mode7_draw`, `close`, `free`
 - [`test`](src/modules/test.rs): Assertions (assert, assert_eq, assert_ne, assert_err, assert_snapshot) — `assert`, `assert_eq`, `assert_ne`, `assert_err`, `assert_snapshot`
 - [`tiled`](src/modules/tiled.rs): Tiled .tmj/.tmx map loading, solid collision grids & terrain alignment — `load`, `info`, `stats`, `layers`, `tile_at`, `solid_grid`, `is_solid`, `place_on_terrain`, `draw`, `close`, `free`
@@ -249,7 +249,7 @@ spec "player mana stays non-negative" {
 - `askane --explain <E...|W...>` — explain diagnostic error or warning code
 - `askane info` / `askane doctor` — runtime summary or backend/environment diagnostics
 - `askane modules [--json | --markdown [--check]]` — list all 63 built-in standard library modules or verify synced docs
-- `askane bundle <dir> [--out game.pak] [--embed out.exe] [--pack-askc]` — package into signed/hashed `ASKANE-PAK` single-file binary
+- `askane bundle <dir> [--out game.pak] [--embed out.exe] [--pack-askc]` — package into SHA-256 verified `ASKANE-PAK` single-file binary
 - `askane lsp` — start stdio JSON-RPC 2.0 Language Server
 - `askane clean [--dry-run] [--snapshots] [dir]` — clean `.askc` bytecode caches (`__askcache__/`) and temp artifacts
 - `askane fmt [--check] [--diff] [--stdin] <file_or_dir>` — format Askane source code (reads `[fmt] indent` from `askane.toml`)
@@ -269,7 +269,7 @@ Granular permission flags are supported in addition to `--unsafe`:
 - `--allow-read[=dir,...]` / `--allow-write[=dir,...]`: allow reading/writing outside the script directory
 - `--allow-audio`: allow multi-channel audio device/engine access (legacy `play(path)`/`stop()` still work under `--allow-read`)
 - `--allow-env[=VAR,...]`: allow `sys.env()` / `os.env()` (all or specific variables)
-- `--allow-args`: allow `sys.args()` / `os.args()`
+- `--allow-args`: allow `sys.args()` / `os.args()` (note: passing `-- <args>` after a script automatically enables script args without `--allow-args`, and `sys.exit([code])` works cleanly in CLI scripts; `--allow-net` blocks private/loopback SSRF IPs unless explicitly allowlisted)
 - `--bundle <pak>` / `--bundle-mode=hermetic|overlay`: run a packaged `ASKANE-PAK` archive in isolated or disk-overlay VFS mode
 - `--max-steps=N`: override the 10-million sandbox instruction budget
 - `--timeout=MS`: override the 30-second sandbox wall-clock deadline
@@ -287,7 +287,7 @@ This is an in-process policy, **not an OS security boundary**: filesystem checks
   <img src="docs/roadmap.jpg" alt="Askane Roadmap" />
 </a>
 
-Click [ROADMAP.md](ROADMAP.md) for the full milestone breakdown (released history through `v0.20.0`, and the upcoming `v0.21.0` rasterizer/fonts -> `v0.22.0` `gfx3d` plan).
+Click [ROADMAP.md](ROADMAP.md) for the full milestone breakdown (released history through `v0.20.1`, and the upcoming `v0.21.0` rasterizer/fonts -> `v0.22.0` `gfx3d` plan).
 
 ## Mascot
 

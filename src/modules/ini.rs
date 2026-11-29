@@ -40,8 +40,17 @@ fn ini_parse(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
                     idx + 1
                 ));
             }
-            root.entry(section.clone())
-                .or_insert_with(|| Value::dict(new_dict_map()));
+            if let Some(existing) = root.get(&section) {
+                if !matches!(existing, Value::Dict(_)) {
+                    return Err(format!(
+                        "ini.parse(): section '[{}]' at line {} conflicts with an existing key",
+                        section,
+                        idx + 1
+                    ));
+                }
+            } else {
+                root.insert(section.clone(), Value::dict(new_dict_map()));
+            }
             current_section = Some(section);
             continue;
         }

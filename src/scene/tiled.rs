@@ -367,7 +367,11 @@ fn parse_tsj_dict(
         .to_string();
     let tw = j_usize(map.get("tilewidth"), 32, "tilewidth")?.clamp(1, MAX_TILED_DIM) as u32;
     let th = j_usize(map.get("tileheight"), 32, "tileheight")?.clamp(1, MAX_TILED_DIM) as u32;
-    let tile_count = j_usize(map.get("tilecount"), 0, "tilecount")? as u32;
+    let tile_count = j_usize(map.get("tilecount"), 0, "tilecount")?;
+    if tile_count > 65536 {
+        return Err("E_TILED_LIMIT: tileset tilecount exceeds 65536".to_string());
+    }
+    let tile_count = tile_count as u32;
     let columns = j_usize(map.get("columns"), 1, "columns")?.min(MAX_TILED_DIM) as u32;
     let image = if let Some(im) = map.get("image").and_then(|v| v.as_str()) {
         if im.is_empty() {
@@ -449,6 +453,9 @@ fn parse_tsx_dom(
         .get("tilecount")
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
+    if tile_count > 65536 {
+        return Err("E_TILED_LIMIT: tileset tilecount exceeds 65536".to_string());
+    }
     let columns = node
         .attrs
         .get("columns")
@@ -509,7 +516,7 @@ pub fn load_tmj_map(vm: &mut VM, map_ref: &AssetRef, raw_bytes: &[u8]) -> Result
     let text = std::str::from_utf8(raw_bytes)
         .map_err(|_| "E_TILED_CORRUPT: TMJ file is not valid UTF-8".to_string())?;
     let val = parse_limited(text, 100_000, 128, 4 * 1024 * 1024, Some(&|| vm.check_timeout()))?;
-    let Value::Dict(root_rc) = val else {
+    let Value::Dict(ref root_rc) = val else {
         return Err("E_TILED_CORRUPT: TMJ root must be object".to_string());
     };
     let root = root_rc.borrow();
@@ -564,7 +571,7 @@ pub fn load_tmj_map(vm: &mut VM, map_ref: &AssetRef, raw_bytes: &[u8]) -> Result
                         4 * 1024 * 1024,
                         Some(&|| vm.check_timeout()),
                     )?;
-                    let Value::Dict(ext_rc) = ext_val else {
+                    let Value::Dict(ref ext_rc) = ext_val else {
                         return Err("E_TILED_CORRUPT: TSJ root must be object".to_string());
                     };
                     tilesets.push(parse_tsj_dict(&ext_rc.borrow(), &child, first_gid)?);
@@ -595,6 +602,12 @@ pub fn load_tmj_map(vm: &mut VM, map_ref: &AssetRef, raw_bytes: &[u8]) -> Result
                 .to_string();
             let lw = j_usize(ld.get("width"), width, "layer.width")?;
             let lh = j_usize(ld.get("height"), height, "layer.height")?;
+            if lw > MAX_TILED_DIM
+                || lh > MAX_TILED_DIM
+                || lw.checked_mul(lh).is_none_or(|n| n > MAX_TILED_CELLS)
+            {
+                return Err("E_TILED_LIMIT: layer dimensions exceed limit".to_string());
+            }
             let offset_x = j_f32(ld.get("offsetx"), 0.0, "layer.offsetx")?;
             let offset_y = j_f32(ld.get("offsety"), 0.0, "layer.offsety")?;
             let parallax_x = j_f32(ld.get("parallaxx"), 1.0, "layer.parallaxx")?;
@@ -772,7 +785,7 @@ pub fn load_tmx_map(vm: &mut VM, map_ref: &AssetRef, raw_bytes: &[u8]) -> Result
                         4 * 1024 * 1024,
                         Some(&|| vm.check_timeout()),
                     )?;
-                    let Value::Dict(ext_rc) = ext_val else {
+                    let Value::Dict(ref ext_rc) = ext_val else {
                         return Err("E_TILED_CORRUPT: TSJ root must be object".to_string());
                     };
                     tilesets.push(parse_tsj_dict(&ext_rc.borrow(), &child, first_gid)?);
@@ -804,6 +817,12 @@ pub fn load_tmx_map(vm: &mut VM, map_ref: &AssetRef, raw_bytes: &[u8]) -> Result
                 .get("height")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(height);
+            if lw > MAX_TILED_DIM
+                || lh > MAX_TILED_DIM
+                || lw.checked_mul(lh).is_none_or(|n| n > MAX_TILED_CELLS)
+            {
+                return Err("E_TILED_LIMIT: layer dimensions exceed limit".to_string());
+            }
             let offset_x = ch
                 .attrs
                 .get("offsetx")

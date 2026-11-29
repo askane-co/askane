@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 
 use crate::modules::build_module;
 use crate::value::Value;
@@ -14,16 +14,31 @@ pub fn module() -> Value {
             ("cyan", term_cyan),
             ("bold", term_bold),
             ("clear", term_clear),
+            ("is_tty", term_is_tty),
         ],
         &[],
     )
+}
+
+fn no_color_enabled() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
 }
 
 fn wrap_ansi(code: &str, args: &[Value], fn_name: &str) -> Result<Value, String> {
     if args.len() != 1 {
         return Err(format!("term.{}() expects 1 argument", fn_name));
     }
+    if no_color_enabled() {
+        return Ok(Value::from_str(format!("{}", args[0])));
+    }
     Ok(Value::from_str(format!("\x1b[{}m{}\x1b[0m", code, args[0])))
+}
+
+fn term_is_tty(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if !args.is_empty() {
+        return Err("term.is_tty() expects 0 arguments".to_string());
+    }
+    Ok(Value::Bool(io::stdout().is_terminal()))
 }
 
 fn term_red(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {

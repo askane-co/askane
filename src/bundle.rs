@@ -370,31 +370,18 @@ fn compose_chars(chars: &[char]) -> String {
 }
 
 pub fn is_windows_reserved_stem(stem: &str) -> bool {
-    matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    let clean = stem.trim_end_matches(' ').to_ascii_uppercase();
+    if matches!(
+        clean.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    (clean.starts_with("COM") || clean.starts_with("LPT"))
+        && clean.len() >= 4
+        && clean[3..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '\u{00B9}' | '\u{00B2}' | '\u{00B3}'))
 }
 
 pub fn validate_pak_entry_name(raw: &str) -> Result<String, String> {
@@ -543,17 +530,22 @@ fn collect_dir_entries(
     for p in children {
         let meta = fs::symlink_metadata(&p)
             .map_err(|e| format!("bundle stat '{}': {}", p.display(), e))?;
-        if meta.file_type().is_symlink() {
+        if crate::modules::fs::is_symlink_or_reparse_point(&meta) {
             continue;
         }
         let fname = p
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        if matches!(fname.as_str(), ".git" | ".askane_cache" | "target") {
+        let low_fname = fname.to_ascii_lowercase();
+        if matches!(
+            low_fname.as_str(),
+            ".git" | ".askane_cache" | "__askcache__" | "target" | ".env"
+        ) || (low_fname.starts_with(".env.") && low_fname != ".env.example")
+        {
             continue;
         }
-        if fname.ends_with(".pak") {
+        if low_fname.ends_with(".pak") {
             continue;
         }
         if meta.is_dir() {
@@ -650,15 +642,14 @@ pub fn build_pak_from_target(
     let (root, default_entry) = if target.is_dir() {
         let mut entry = "main.ask".to_string();
         let toml_path = target.join("askane.toml");
-        if toml_path.is_file() {
-            if let Ok(text) = fs::read_to_string(&toml_path) {
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    if let Some(rest) = trimmed.strip_prefix("entry") {
-                        if let Some((_, val)) = rest.split_once('=') {
-                            let clean = val.trim().trim_matches('"').trim_matches('\'');
+        if let Ok(tmeta) = fs::symlink_metadata(&toml_path) {
+            if !crate::modules::fs::is_symlink_or_reparse_point(&tmeta) && tmeta.is_file() {
+                if let Ok(text) = fs::read_to_string(&toml_path) {
+                    if let Ok(manifest) = crate::parse_askane_manifest(&text) {
+                        if let Some(ent) = manifest.entry {
+                            let clean = ent.trim().replace('\\', "/");
                             if !clean.is_empty() {
-                                entry = clean.replace('\\', "/");
+                                entry = clean;
                             }
                         }
                     }
@@ -1148,26 +1139,28 @@ impl PakArchive {
     }
 
     pub fn list_dir(&self, raw_rel: &str) -> Vec<String> {
-        let prefix = match raw_rel.trim() {
-            "" | "." | "./" => String::new(),
+        let prefix_segs: Vec<String> = match raw_rel.trim() {
+            "" | "." | "./" => Vec::new(),
             other => match logical_normalize_rel(other) {
-                Ok(n) => format!("{}/", n.to_lowercase()),
+                Ok(n) => n.split('/').map(|s| s.to_lowercase()).collect(),
                 Err(_) => return Vec::new(),
             },
         };
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for e in &self.entries {
-            let low = e.name.to_lowercase();
-            let rest_start = if prefix.is_empty() {
-                0
-            } else if low.starts_with(&prefix) {
-                prefix.len()
-            } else {
+            let segs: Vec<&str> = e.name.split('/').collect();
+            if segs.len() <= prefix_segs.len() {
                 continue;
-            };
-            let rest = &e.name[rest_start..];
-            let child = rest.split('/').next().unwrap_or("");
+            }
+            if !segs
+                .iter()
+                .zip(prefix_segs.iter())
+                .all(|(a, b)| a.to_lowercase() == *b)
+            {
+                continue;
+            }
+            let child = segs[prefix_segs.len()];
             if !child.is_empty() && seen.insert(child.to_lowercase()) {
                 out.push(child.to_string());
             }
@@ -1189,7 +1182,17 @@ pub fn embed_pak_into_executable(
     let host_bytes =
         fs::read(&host_exe).map_err(|e| format!("Failed to read host binary '{}': {}", host_exe.display(), e))?;
     let clean_host_len = match find_trailer_slice(&host_bytes) {
-        Some((off, _, _)) => off as usize,
+        Some((off, size, _)) => {
+            let valid = off
+                .checked_add(size)
+                .and_then(|s| s.checked_add(PAK_TRAILER_SIZE as u64))
+                == Some(host_bytes.len() as u64);
+            if valid && (off as usize) <= host_bytes.len() {
+                off as usize
+            } else {
+                host_bytes.len()
+            }
+        }
         None => host_bytes.len(),
     };
     let clean_host = &host_bytes[..clean_host_len];

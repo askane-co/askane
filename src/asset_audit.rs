@@ -19,11 +19,12 @@ fn asset_arg_indices(mod_name: &str, fn_name: &str) -> Option<&'static [usize]> 
     match (mod_name, fn_name) {
         (
             "assets",
-            "load_image" | "load_texture" | "load_sound" | "read_bytes" | "read_text" | "exists"
-            | "mount",
+            "load_image" | "load_texture" | "load_sound" | "image" | "texture" | "sound"
+            | "read_bytes" | "read_text" | "exists" | "mount",
         ) => Some(&[0]),
+        ("image", "load" | "info" | "meta") => Some(&[0]),
         ("gfx", "load_image" | "font_load_bmfont") => Some(&[0]),
-        ("audio", "play" | "sound" | "stream") => Some(&[0]),
+        ("audio", "load" | "music_load" | "stream") => Some(&[0]),
         ("mesh", "load") => Some(&[0]),
         ("tiled", "load") => Some(&[0]),
         ("terrain", "load") => Some(&[0]),
@@ -360,7 +361,23 @@ impl<'a> AssetAuditor<'a> {
             Expr::Call { callee, args, .. } => {
                 self.visit_expr(callee);
                 if let Some((m, f)) = self.resolve_callee(callee) {
-                    if let Some(indices) = asset_arg_indices(&m, &f) {
+                    if m == "cubemap" && f == "load" && args.len() == 1 {
+                        if let Expr::List(items, _) = &args[0] {
+                            for item in items {
+                                self.check_arg(&m, &f, item);
+                            }
+                        } else {
+                            self.check_arg(&m, &f, &args[0]);
+                        }
+                    } else if m == "image" && f == "atlas_from_paths" {
+                        if let Some(Expr::List(items, _)) = args.first() {
+                            for item in items {
+                                self.check_arg(&m, &f, item);
+                            }
+                        } else if let Some(first) = args.first() {
+                            self.check_arg(&m, &f, first);
+                        }
+                    } else if let Some(indices) = asset_arg_indices(&m, &f) {
                         for &idx in indices {
                             if let Some(arg) = args.get(idx) {
                                 self.check_arg(&m, &f, arg);
@@ -490,14 +507,21 @@ fn static_pair(mod_name: &str, fn_name: &str) -> Option<(&'static str, &'static 
         ("assets", "load_image") => Some(("assets", "load_image")),
         ("assets", "load_texture") => Some(("assets", "load_texture")),
         ("assets", "load_sound") => Some(("assets", "load_sound")),
+        ("assets", "image") => Some(("assets", "image")),
+        ("assets", "texture") => Some(("assets", "texture")),
+        ("assets", "sound") => Some(("assets", "sound")),
         ("assets", "read_bytes") => Some(("assets", "read_bytes")),
         ("assets", "read_text") => Some(("assets", "read_text")),
         ("assets", "exists") => Some(("assets", "exists")),
         ("assets", "mount") => Some(("assets", "mount")),
+        ("image", "load") => Some(("image", "load")),
+        ("image", "info") => Some(("image", "info")),
+        ("image", "meta") => Some(("image", "meta")),
+        ("image", "atlas_from_paths") => Some(("image", "atlas_from_paths")),
         ("gfx", "load_image") => Some(("gfx", "load_image")),
         ("gfx", "font_load_bmfont") => Some(("gfx", "font_load_bmfont")),
-        ("audio", "play") => Some(("audio", "play")),
-        ("audio", "sound") => Some(("audio", "sound")),
+        ("audio", "load") => Some(("audio", "load")),
+        ("audio", "music_load") => Some(("audio", "music_load")),
         ("audio", "stream") => Some(("audio", "stream")),
         ("mesh", "load") => Some(("mesh", "load")),
         ("tiled", "load") => Some(("tiled", "load")),

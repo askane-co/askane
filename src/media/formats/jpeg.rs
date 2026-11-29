@@ -264,54 +264,19 @@ fn idct_1d(src: &[i32; 8], dst: &mut [i32; 8], pass2: bool) {
         && src[6] == 0
         && src[7] == 0
     {
+        let prod = (src[0] as i64).saturating_mul(1448);
         let dc = if pass2 {
-            ((src[0] + 1024) >> 11).clamp(-1024, 1024)
+            ((prod.saturating_add(1 << 15)) >> 16).clamp(-1024, 1024) as i32
         } else {
-            src[0] << 3
+            ((prod.saturating_add(1 << 7)) >> 8).clamp(i32::MIN as i64, i32::MAX as i64) as i32
         };
         dst.fill(dc);
         return;
     }
 
-    let mut x0 = (src[0] << 11) + 128;
-    let mut x1 = src[4] << 11;
-    let mut x2 = src[6];
-    let mut x3 = src[2];
-    let mut x4 = src[1];
-    let mut x5 = src[7];
-    let mut x6 = src[5];
-    let mut x7 = src[3];
-
-    if pass2 {
-        x0 = (src[0] << 8) + 8192;
-        x1 = src[4] << 8;
-        x2 = src[6];
-        x3 = src[2];
-        x4 = src[1];
-        x5 = src[7];
-        x6 = src[5];
-        x7 = src[3];
-    }
-
-    // Even part (pass1 scales by <<11, pass2 scales by <<8 to stay strictly in i32)
-    let shift = if pass2 { 14 } else { 8 };
-    let _ = W1_W7;
-    let _ = W1_M7;
-    let _ = W3_W5;
-    let _ = W3_M5;
-
-    let stage1 = if pass2 {
-        let _ = x1;
-        // Reuse uniform integer scale regardless of pass using exact pass factors:
-        false
-    } else {
-        true
-    };
-    let _ = stage1;
-
     // Unified orthogonal integer cosine factors scaled by 4096 (12 fractional bits).
-    // C[k][x] = norm(k) * cos((2x+1)*k*pi/16) * 4096, deterministic i32 matrix multiply.
-    const K: [[i32; 8]; 8] = [
+    // C[k][x] = norm(k) * cos((2x+1)*k*pi/16) * 4096, deterministic i64 matrix multiply.
+    const K: [[i64; 8]; 8] = [
         [1448, 1448, 1448, 1448, 1448, 1448, 1448, 1448],
         [2009, 1703, 1138, 399, -399, -1138, -1703, -2009],
         [1892, 784, -784, -1892, -1892, -784, 784, 1892],
@@ -321,18 +286,19 @@ fn idct_1d(src: &[i32; 8], dst: &mut [i32; 8], pass2: bool) {
         [784, -1892, 1892, -784, -784, 1892, -1892, 784],
         [399, -1138, 1703, -2009, 2009, -1703, 1138, -399],
     ];
-    let _ = (W2_W6, W2_M6, x0, x2, x3, x4, x5, x6, x7, shift);
+    let _ = (W1_W7, W1_M7, W2_W6, W2_M6, W3_W5, W3_M5);
 
     for x in 0..8 {
-        let mut sum: i32 = 0;
+        let mut sum: i64 = 0;
         for k in 0..8 {
-            sum += src[k] * K[k][x];
+            sum = sum.saturating_add((src[k] as i64).saturating_mul(K[k][x]));
         }
-        dst[x] = if pass2 {
-            (sum + (1 << 15)) >> 16
+        let shifted = if pass2 {
+            (sum.saturating_add(1 << 15)) >> 16
         } else {
-            (sum + (1 << 7)) >> 8
+            (sum.saturating_add(1 << 7)) >> 8
         };
+        dst[x] = shifted.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     }
 }
 
@@ -653,8 +619,8 @@ pub fn decode_jpeg(
                         return Err(err_corrupt("JPEG DC category > 11"));
                     }
                     let bits = reader.get_bits(cat)?;
-                    dc_pred[c_idx] += extend_sign(bits, cat);
-                    coeffs[0] = dc_pred[c_idx] * qtable[0];
+                    dc_pred[c_idx] = dc_pred[c_idx].saturating_add(extend_sign(bits, cat));
+                    coeffs[0] = dc_pred[c_idx].saturating_mul(qtable[0]);
 
                     let mut k = 1usize;
                     while k < 64 {

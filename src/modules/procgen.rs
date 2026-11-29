@@ -684,12 +684,21 @@ fn pg_scatter(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let target = *cnt_i as usize;
     let min_d2 = min_dist * min_dist;
     let max_attempts = target.saturating_mul(16).max(64).min(400_000);
+    vm.charge_alloc(target.saturating_mul(16))?;
     let mut pts: Vec<[f64; 2]> = Vec::with_capacity(target);
     let mut state = splitmix64(seed ^ 0xA5A5_5A5A_1234_5678);
+    let mut checks: u64 = 0;
 
-    for _ in 0..max_attempts {
+    for attempt in 0..max_attempts {
         if pts.len() >= target {
             break;
+        }
+        if (attempt & 255) == 0 {
+            vm.check_timeout()?;
+            if checks > 0 {
+                vm.charge_work(checks / 64 + 1)?;
+                checks = 0;
+            }
         }
         state = splitmix64(state);
         let ux = ((state >> 32) as f64) / (u32::MAX as f64);
@@ -699,6 +708,7 @@ fn pg_scatter(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         let py = uy * h;
         let mut ok = true;
         for &[ex, ey] in &pts {
+            checks = checks.saturating_add(1);
             let dx = px - ex;
             let dy = py - ey;
             if dx * dx + dy * dy < min_d2 {
@@ -710,8 +720,11 @@ fn pg_scatter(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             pts.push([px, py]);
         }
     }
+    if checks > 0 {
+        vm.charge_work(checks / 64 + 1)?;
+    }
 
-    vm.charge_alloc(pts.len().saturating_mul(48))?;
+    vm.charge_alloc(pts.len().saturating_mul(32))?;
     let vals: Vec<Value> = pts
         .into_iter()
         .map(|[px, py]| {

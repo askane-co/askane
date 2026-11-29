@@ -16,7 +16,7 @@ Runnable scripts and mini-projects demonstrating Askane syntax, capability flags
 | [logo_gen.ask](logo_gen.ask) | Procedural PNG & SVG generator (`bytes`, `compress`, `fs`) | Default sandbox (writes in script dir) | `askane examples/logo_gen.ask` |
 | [modules_demo.ask](modules_demo.ask) | Stdlib + relative module imports + `mem` demo | `--unsafe` + `ASKANE_ENABLE_UNSAFE_MEM=1` | `ASKANE_ENABLE_UNSAFE_MEM=1 askane --unsafe examples/modules_demo.ask` |
 | [math_helper.ask](math_helper.ask) | Helper module imported by [modules_demo.ask](modules_demo.ask) | Imported automatically | *(library module)* |
-| [api_demo.ask](api_demo.ask) | HTTPS GET + `json.parse` (Windows WinHTTP) | `--allow-net=httpbin.org` or `--unsafe` | `askane --allow-net=httpbin.org examples/api_demo.ask` |
+| [api_demo.ask](api_demo.ask) | HTTPS GET + `json.parse` (Windows WinHTTP / Linux OpenSSL) | `--allow-net=httpbin.org` or `--unsafe` | `askane --allow-net=httpbin.org examples/api_demo.ask` |
 
 You can also open any example visually in **Askane Studio v2** on Windows:
 

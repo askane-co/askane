@@ -122,7 +122,115 @@ mod win32 {
 }
 
 #[cfg(windows)]
-fn mem_current_pid(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+mod mem_handles {
+    use super::win32;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    pub struct OwnedProcessHandle(win32::Handle);
+
+    impl OwnedProcessHandle {
+        pub fn raw(&self) -> win32::Handle {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedProcessHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != win32::INVALID_HANDLE_VALUE {
+                unsafe {
+                    win32::CloseHandle(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    struct MemRegistry {
+        next_id: u64,
+        handles: HashMap<u64, OwnedProcessHandle>,
+    }
+
+    thread_local! {
+        static REGISTRY: RefCell<MemRegistry> = RefCell::new(MemRegistry {
+            next_id: 1,
+            handles: HashMap::new(),
+        });
+    }
+
+    pub fn insert(raw: win32::Handle) -> Result<i64, String> {
+        REGISTRY.with(|reg| {
+            let mut reg = reg.borrow_mut();
+            if reg.handles.len() >= 128 {
+                unsafe {
+                    win32::CloseHandle(raw);
+                }
+                return Err("mem.open(): too many open process handles (limit 128)".to_string());
+            }
+            let mut id = crate::modules::fs::next_secure_handle_id(&mut reg.next_id);
+            while reg.handles.contains_key(&id) {
+                id = crate::modules::fs::next_secure_handle_id(&mut reg.next_id);
+            }
+            reg.handles.insert(id, OwnedProcessHandle(raw));
+            Ok(id as i64)
+        })
+    }
+
+    pub fn with_handle<R>(
+        id: i64,
+        f: impl FnOnce(win32::Handle) -> Result<R, String>,
+    ) -> Result<R, String> {
+        if id <= 0 {
+            return Err("Invalid process handle".to_string());
+        }
+        REGISTRY.with(|reg| {
+            let reg = reg.borrow();
+            let Some(owned) = reg.handles.get(&(id as u64)) else {
+                return Err("Invalid or closed process handle".to_string());
+            };
+            f(owned.raw())
+        })
+    }
+
+    pub fn close(id: i64) -> Result<(), String> {
+        if id <= 0 {
+            return Err("mem.close() received invalid handle".to_string());
+        }
+        REGISTRY.with(|reg| {
+            if reg.borrow_mut().handles.remove(&(id as u64)).is_some() {
+                Ok(())
+            } else {
+                Err("mem.close(): handle is invalid or already closed".to_string())
+            }
+        })
+    }
+
+    pub fn reset() {
+        REGISTRY.with(|reg| {
+            reg.borrow_mut().handles.clear();
+        });
+    }
+}
+
+pub fn reset_state() {
+    #[cfg(windows)]
+    mem_handles::reset();
+}
+
+#[cfg(windows)]
+fn require_unsandboxed_mem(vm: &VM, fn_name: &str) -> Result<(), String> {
+    if vm.is_sandboxed() {
+        return Err(format!(
+            "mem.{}() is disabled in sandbox mode (requires --unsafe and ASKANE_ENABLE_UNSAFE_MEM=1)",
+            fn_name
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn mem_current_pid(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "current_pid")?;
     if !args.is_empty() {
         return Err("mem.current_pid() expects 0 arguments".to_string());
     }
@@ -131,7 +239,8 @@ fn mem_current_pid(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
 }
 
 #[cfg(windows)]
-fn mem_find_pid(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn mem_find_pid(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "find_pid")?;
     if args.len() != 1 {
         return Err("mem.find_pid() expects 1 argument (process_name)".to_string());
     }
@@ -173,24 +282,31 @@ fn mem_find_pid(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
 }
 
 #[cfg(windows)]
-fn mem_open(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn mem_open(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "open")?;
     if args.len() != 1 {
         return Err("mem.open() expects 1 argument (pid)".to_string());
     }
     let pid = match &args[0] {
-        Value::Int(p) if *p >= 0 => *p as u32,
+        Value::Int(p) => u32::try_from(*p)
+            .map_err(|_| "mem.open() expects a valid 32-bit non-negative PID".to_string())?,
         _ => return Err("mem.open() expects a non-negative integer PID".to_string()),
     };
+    let self_pid = unsafe { win32::GetCurrentProcessId() };
+    if pid == 0 || pid == self_pid {
+        return Err("mem.open() cannot open PID 0 or the current Askane process".to_string());
+    }
 
     let handle = unsafe { win32::OpenProcess(win32::PROCESS_ACCESS, 0, pid) };
     if handle.is_null() {
         return Err(format!("Failed to open process {}", pid));
     }
-    Ok(Value::Int(handle as isize as i64))
+    Ok(Value::Int(mem_handles::insert(handle)?))
 }
 
 #[cfg(windows)]
-fn mem_close(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn mem_close(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "close")?;
     if args.len() != 1 {
         return Err("mem.close() expects 1 argument (handle)".to_string());
     }
@@ -198,22 +314,19 @@ fn mem_close(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         Value::Int(h) => *h,
         _ => return Err("mem.close() expects an integer handle".to_string()),
     };
-    if h == 0 || h == -1 {
-        return Err("mem.close() received invalid handle".to_string());
-    }
-    unsafe {
-        win32::CloseHandle(h as isize as win32::Handle);
-    }
+    mem_handles::close(h)?;
     Ok(Value::Unit)
 }
 
 #[cfg(windows)]
-fn mem_module_base(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn mem_module_base(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "module_base")?;
     if args.len() != 2 {
         return Err("mem.module_base() expects 2 arguments (pid, module_name)".to_string());
     }
     let pid = match &args[0] {
-        Value::Int(p) if *p >= 0 => *p as u32,
+        Value::Int(p) => u32::try_from(*p)
+            .map_err(|_| "mem.module_base() expects a valid 32-bit non-negative PID".to_string())?,
         _ => return Err("mem.module_base() expects a non-negative integer PID".to_string()),
     };
     let target = match &args[1] {
@@ -257,52 +370,50 @@ fn mem_module_base(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
 }
 
 #[cfg(windows)]
-fn read_raw<T: Copy>(handle: i64, addr: i64) -> Result<T, String> {
-    if handle == 0 || handle == -1 {
-        return Err("Invalid process handle".to_string());
-    }
+fn read_raw<T: Copy>(handle_id: i64, addr: i64) -> Result<T, String> {
     if addr == 0 {
         return Err("Cannot read from null address (0x0)".to_string());
     }
-    let mut buf = std::mem::MaybeUninit::<T>::uninit();
-    let mut read = 0usize;
-    let ok = unsafe {
-        win32::ReadProcessMemory(
-            handle as isize as win32::Handle,
-            addr as usize as *const std::ffi::c_void,
-            buf.as_mut_ptr() as *mut std::ffi::c_void,
-            std::mem::size_of::<T>(),
-            &mut read,
-        )
-    };
-    if ok == 0 || read != std::mem::size_of::<T>() {
-        return Err(format!("ReadProcessMemory failed at 0x{:X}", addr));
-    }
-    Ok(unsafe { buf.assume_init() })
+    mem_handles::with_handle(handle_id, |raw_handle| {
+        let mut buf = std::mem::MaybeUninit::<T>::uninit();
+        let mut read = 0usize;
+        let ok = unsafe {
+            win32::ReadProcessMemory(
+                raw_handle,
+                addr as usize as *const std::ffi::c_void,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                std::mem::size_of::<T>(),
+                &mut read,
+            )
+        };
+        if ok == 0 || read != std::mem::size_of::<T>() {
+            return Err(format!("ReadProcessMemory failed at 0x{:X}", addr));
+        }
+        Ok(unsafe { buf.assume_init() })
+    })
 }
 
 #[cfg(windows)]
-fn write_raw<T: Copy>(handle: i64, addr: i64, val: T) -> Result<(), String> {
-    if handle == 0 || handle == -1 {
-        return Err("Invalid process handle".to_string());
-    }
+fn write_raw<T: Copy>(handle_id: i64, addr: i64, val: T) -> Result<(), String> {
     if addr == 0 {
         return Err("Cannot write to null address (0x0)".to_string());
     }
-    let mut written = 0usize;
-    let ok = unsafe {
-        win32::WriteProcessMemory(
-            handle as isize as win32::Handle,
-            addr as usize as *mut std::ffi::c_void,
-            (&val as *const T) as *const std::ffi::c_void,
-            std::mem::size_of::<T>(),
-            &mut written,
-        )
-    };
-    if ok == 0 || written != std::mem::size_of::<T>() {
-        return Err(format!("WriteProcessMemory failed at 0x{:X}", addr));
-    }
-    Ok(())
+    mem_handles::with_handle(handle_id, |raw_handle| {
+        let mut written = 0usize;
+        let ok = unsafe {
+            win32::WriteProcessMemory(
+                raw_handle,
+                addr as usize as *mut std::ffi::c_void,
+                (&val as *const T) as *const std::ffi::c_void,
+                std::mem::size_of::<T>(),
+                &mut written,
+            )
+        };
+        if ok == 0 || written != std::mem::size_of::<T>() {
+            return Err(format!("WriteProcessMemory failed at 0x{:X}", addr));
+        }
+        Ok(())
+    })
 }
 
 #[cfg(windows)]
@@ -320,31 +431,36 @@ fn parse_handle_addr(args: &[Value], fn_name: &str) -> Result<(i64, i64), String
 }
 
 #[cfg(windows)]
-fn mem_read_i32(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn mem_read_i32(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "read_i32")?;
     let (h, a) = parse_handle_addr(args, "read_i32")?;
     Ok(Value::Int(read_raw::<i32>(h, a)? as i64))
 }
 
 #[cfg(windows)]
-fn mem_read_i64(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn mem_read_i64(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "read_i64")?;
     let (h, a) = parse_handle_addr(args, "read_i64")?;
     Ok(Value::Int(read_raw::<i64>(h, a)?))
 }
 
 #[cfg(windows)]
-fn mem_read_f32(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn mem_read_f32(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "read_f32")?;
     let (h, a) = parse_handle_addr(args, "read_f32")?;
     Ok(Value::Float(read_raw::<f32>(h, a)? as f64))
 }
 
 #[cfg(windows)]
-fn mem_read_f64(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn mem_read_f64(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "read_f64")?;
     let (h, a) = parse_handle_addr(args, "read_f64")?;
     Ok(Value::Float(read_raw::<f64>(h, a)?))
 }
 
 #[cfg(windows)]
-fn mem_read_bytes(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn mem_read_bytes(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "read_bytes")?;
     if args.len() != 3 {
         return Err("mem.read_bytes() expects 3 arguments (handle, addr, size)".to_string());
     }
@@ -359,33 +475,37 @@ fn mem_read_bytes(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             );
         }
     };
-    if h == 0 || h == -1 {
-        return Err("Invalid process handle".to_string());
-    }
     if a == 0 {
         return Err("Cannot read from null address (0x0)".to_string());
     }
-    let mut buf = vec![0u8; size];
-    let mut read = 0usize;
-    let ok = unsafe {
-        win32::ReadProcessMemory(
-            h as isize as win32::Handle,
-            a as usize as *const std::ffi::c_void,
-            buf.as_mut_ptr() as *mut std::ffi::c_void,
-            size,
-            &mut read,
-        )
-    };
-    if ok == 0 {
-        return Err(format!("ReadProcessMemory failed at 0x{:X}", a));
-    }
-    buf.truncate(read);
+    vm.charge_alloc(
+        size.saturating_mul(std::mem::size_of::<Value>().saturating_add(1)),
+    )?;
+    let buf = mem_handles::with_handle(h, |raw_handle| {
+        let mut buf = vec![0u8; size];
+        let mut read = 0usize;
+        let ok = unsafe {
+            win32::ReadProcessMemory(
+                raw_handle,
+                a as usize as *const std::ffi::c_void,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                size,
+                &mut read,
+            )
+        };
+        if ok == 0 {
+            return Err(format!("ReadProcessMemory failed at 0x{:X}", a));
+        }
+        buf.truncate(read);
+        Ok(buf)
+    })?;
     let list = buf.into_iter().map(|b| Value::Int(b as i64)).collect();
     Ok(Value::List(std::rc::Rc::new(std::cell::RefCell::new(list))))
 }
 
 #[cfg(windows)]
-fn mem_write_i32(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn mem_write_i32(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "write_i32")?;
     if args.len() != 3 {
         return Err("mem.write_i32() expects 3 arguments (handle, addr, val)".to_string());
     }
@@ -399,7 +519,8 @@ fn mem_write_i32(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
 }
 
 #[cfg(windows)]
-fn mem_write_i64(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn mem_write_i64(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "write_i64")?;
     if args.len() != 3 {
         return Err("mem.write_i64() expects 3 arguments (handle, addr, val)".to_string());
     }
@@ -413,7 +534,8 @@ fn mem_write_i64(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
 }
 
 #[cfg(windows)]
-fn mem_write_f32(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn mem_write_f32(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "write_f32")?;
     if args.len() != 3 {
         return Err("mem.write_f32() expects 3 arguments (handle, addr, val)".to_string());
     }
@@ -432,7 +554,8 @@ fn mem_write_f32(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
 }
 
 #[cfg(windows)]
-fn mem_write_f64(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn mem_write_f64(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    require_unsandboxed_mem(vm, "write_f64")?;
     if args.len() != 3 {
         return Err("mem.write_f64() expects 3 arguments (handle, addr, val)".to_string());
     }
@@ -452,7 +575,7 @@ fn mem_write_f64(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
 
 #[cfg(not(windows))]
 fn unsupported(_vm: &mut VM, _args: &[Value]) -> Result<Value, String> {
-    Err("mem module is only supported on Windows".to_string())
+    Err("E_BACKEND_UNAVAILABLE: mem module is only supported on Windows".to_string())
 }
 
 #[cfg(not(windows))]

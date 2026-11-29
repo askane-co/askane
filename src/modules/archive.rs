@@ -287,7 +287,20 @@ fn read_archive_source<'a>(
         Value::Bytes(b) => Ok(std::borrow::Cow::Borrowed(b.as_slice())),
         Value::Str(path) => {
             use std::io::Read;
-            let resolved = vm.resolve_read_path(path)?;
+            let resolved = match vm.vfs_read_bytes(path)? {
+                crate::bundle::VfsRead::PakBytes(bytes) => {
+                    if bytes.len() > DEFAULT_MAX_DECOMPRESS {
+                        return Err(format!(
+                            "archive read '{}': exceeds {} byte limit",
+                            path, DEFAULT_MAX_DECOMPRESS
+                        ));
+                    }
+                    vm.charge_io(bytes.len())?;
+                    vm.charge_alloc(bytes.len())?;
+                    return Ok(std::borrow::Cow::Owned(bytes));
+                }
+                crate::bundle::VfsRead::DiskPath(p) => p,
+            };
             let file =
                 fs::File::open(&resolved).map_err(|e| format!("archive read '{}': {}", path, e))?;
             let meta = file
@@ -404,7 +417,7 @@ fn ensure_no_symlink_components(
     for part in rel_name.split('/') {
         cur.push(part);
         if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() {
+            if crate::modules::fs::is_symlink_or_reparse_point(&meta) {
                 return Err(format!(
                     "Refusing to traverse or overwrite symlink '{}'",
                     rel_name
@@ -424,7 +437,7 @@ fn archive_extract(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     };
     let dest_root = vm.resolve_write_path(dest_dir)?;
     if let Ok(meta) = fs::symlink_metadata(&dest_root) {
-        if meta.file_type().is_symlink() {
+        if crate::modules::fs::is_symlink_or_reparse_point(&meta) {
             return Err(format!(
                 "archive.extract() dest_dir '{}' cannot be a symlink",
                 dest_dir
@@ -464,7 +477,7 @@ fn archive_extract(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             }
         }
         if let Ok(tmeta) = fs::symlink_metadata(&target_path) {
-            if tmeta.file_type().is_symlink() {
+            if crate::modules::fs::is_symlink_or_reparse_point(&tmeta) {
                 return Err(format!("Refusing to overwrite symlink '{}'", meta.name));
             }
         }

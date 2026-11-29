@@ -531,8 +531,8 @@ impl MixerState {
                         let (loop_a, loop_b) = v.loop_points.unwrap_or((0, tf));
                         let limit_end = if v.loop_mode { loop_b.min(tf) } else { tf };
                         if cur_idx >= limit_end {
-                            if v.loop_mode && loop_b > loop_a {
-                                let loop_len = loop_b - loop_a;
+                            if v.loop_mode && limit_end > loop_a && cur_idx >= loop_a {
+                                let loop_len = limit_end - loop_a;
                                 let wrapped = loop_a + ((cur_idx - loop_a) % loop_len);
                                 v.pos_q32 = (wrapped << 32) | (v.pos_q32 & 0xFFFF_FFFF);
                             } else {

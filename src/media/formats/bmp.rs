@@ -87,10 +87,23 @@ pub fn decode_bmp(
             masks[1] = u32::from_le_bytes([data[m0 + 4], data[m0 + 5], data[m0 + 6], data[m0 + 7]]);
             masks[2] = u32::from_le_bytes([data[m0 + 8], data[m0 + 9], data[m0 + 10], data[m0 + 11]]);
             masks[3] = 0;
+        } else {
+            return Err(err_corrupt("Truncated BMP BI_BITFIELDS masks"));
         }
     } else if bpp == 16 {
         masks = [0x7C00, 0x03E0, 0x001F, 0];
     }
+
+    let min_pixel_offset = if compression == 3 && dib_size < 52 {
+        14usize
+            .checked_add(dib_size)
+            .and_then(|v| v.checked_add(12))
+            .ok_or_else(|| err_corrupt("BMP header offset overflow"))?
+    } else {
+        14usize
+            .checked_add(dib_size)
+            .ok_or_else(|| err_corrupt("BMP header offset overflow"))?
+    };
 
     let mut palette: Vec<[u8; 3]> = Vec::new();
     if bpp <= 8 {
@@ -114,7 +127,7 @@ pub fn decode_bmp(
             let p = pal_start + i * 4;
             palette.push([data[p + 2], data[p + 1], data[p]]);
         }
-    } else if offset < 14 + dib_size {
+    } else if offset < min_pixel_offset {
         return Err(err_corrupt("BMP pixel offset points inside DIB header"));
     }
 

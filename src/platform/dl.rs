@@ -2,8 +2,15 @@
 mod imp {
     use std::ffi::c_void;
 
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
         fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
@@ -20,8 +27,18 @@ mod imp {
                     continue;
                 }
                 let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-                // SAFETY: `wide` is null-terminated UTF-16 valid for the call duration.
-                let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+                let has_path_sep = name.contains('\\') || name.contains('/');
+                let h = unsafe {
+                    if has_path_sep {
+                        LoadLibraryW(wide.as_ptr())
+                    } else {
+                        LoadLibraryExW(
+                            wide.as_ptr(),
+                            std::ptr::null_mut(),
+                            LOAD_LIBRARY_SEARCH_SYSTEM32,
+                        )
+                    }
+                };
                 if !h.is_null() {
                     return Ok(Self { handle: h });
                 }

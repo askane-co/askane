@@ -123,6 +123,9 @@ impl Light {
         } else {
             Vec3::new(0.0, -1.0, 0.0)
         };
+        if !inner_deg.is_finite() || !outer_deg.is_finite() {
+            return Err(err_bad_opt("light cone angles must be finite"));
+        }
         let in_d = inner_deg.clamp(0.0, 179.0);
         let out_d = outer_deg.clamp(in_d + 0.1, 180.0);
         let inner_cos = lut_cos(in_d / 360.0);
@@ -338,6 +341,13 @@ impl Lightmap {
             let y0_px = (sy - r).floor() as isize;
             let x1_px = (sx + r).ceil() as isize;
             let y1_px = (sy + r).ceil() as isize;
+            if x1_px < 0
+                || y1_px < 0
+                || x0_px >= self.canvas_w as isize
+                || y0_px >= self.canvas_h as isize
+            {
+                continue;
+            }
             let tx0 = (x0_px.max(0) as usize / self.scale) / TILE_SIZE;
             let ty0 = (y0_px.max(0) as usize / self.scale) / TILE_SIZE;
             let tx1 = (x1_px.clamp(0, self.canvas_w as isize) as usize / self.scale) / TILE_SIZE;
@@ -395,7 +405,12 @@ impl Lightmap {
                             let mut atten = eval_falloff_sq(l.falloff, d2 / r2);
                             if l.kind == LightKind::Spot {
                                 let d2_len = d2.max(1e-8).sqrt();
-                                let cos_a = (dx * l.dir.x + dy * l.dir.y) / d2_len;
+                                let dir_2d_len = (l.dir.x * l.dir.x + l.dir.y * l.dir.y).sqrt();
+                                let cos_a = if dir_2d_len > 1e-6 {
+                                    (dx * l.dir.x + dy * l.dir.y) / (d2_len * dir_2d_len)
+                                } else {
+                                    1.0
+                                };
                                 if cos_a <= l.outer_cos {
                                     continue;
                                 }

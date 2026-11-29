@@ -1892,6 +1892,14 @@ fn mod_window(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         sess.dpi_scale = w32.dpi_scale;
         sess.win32 = Some(w32);
     }
+    #[cfg(not(windows))]
+    if !headless {
+        let _ = &title;
+        return Err(
+            "E_BACKEND_UNAVAILABLE: native ui.window() requires Windows (pass #{ headless: true } on Linux/macOS)"
+                .to_string(),
+        );
+    }
 
     UI_SESSION.with(|slot| {
         *slot.borrow_mut() = Some(sess);
@@ -1925,19 +1933,28 @@ fn mod_close(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     Ok(Value::Unit)
 }
 
-fn mod_width(_vm: &mut VM, _args: &[Value]) -> Result<Value, String> {
+fn mod_width(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if !args.is_empty() {
+        return Err("ui.width() expects 0 arguments".to_string());
+    }
     Ok(Value::Int(UI_SESSION.with(|s| {
         s.borrow().as_ref().map(|x| x.width as i64).unwrap_or(0)
     })))
 }
 
-fn mod_height(_vm: &mut VM, _args: &[Value]) -> Result<Value, String> {
+fn mod_height(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if !args.is_empty() {
+        return Err("ui.height() expects 0 arguments".to_string());
+    }
     Ok(Value::Int(UI_SESSION.with(|s| {
         s.borrow().as_ref().map(|x| x.height as i64).unwrap_or(0)
     })))
 }
 
-fn mod_dpi_scale(_vm: &mut VM, _args: &[Value]) -> Result<Value, String> {
+fn mod_dpi_scale(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if !args.is_empty() {
+        return Err("ui.dpi_scale() expects 0 arguments".to_string());
+    }
     Ok(Value::Float(UI_SESSION.with(|s| {
         s.borrow().as_ref().map(|x| x.dpi_scale).unwrap_or(1.0)
     })))
@@ -2450,32 +2467,45 @@ mod win32_ui {
         w_param: usize,
         l_param: isize,
     ) -> isize {
-        match msg {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
             WM_CLOSE | WM_DESTROY => {
-                QUEUED.with(|q| q.borrow_mut().closed = true);
+                QUEUED.with(|q| {
+                    if let Ok(mut b) = q.try_borrow_mut() {
+                        b.closed = true;
+                    }
+                });
                 0
             }
             WM_SIZE => {
                 let w = (l_param as usize & 0xFFFF) as i32;
                 let h = ((l_param as usize >> 16) & 0xFFFF) as i32;
                 if w > 0 && h > 0 {
-                    QUEUED.with(|q| q.borrow_mut().resized = Some((w, h)));
+                    QUEUED.with(|q| {
+                        if let Ok(mut b) = q.try_borrow_mut() {
+                            b.resized = Some((w, h));
+                        }
+                    });
                 }
                 0
             }
             WM_MOUSEMOVE => {
                 let x = (l_param as i16) as i32;
                 let y = ((l_param >> 16) as i16) as i32;
-                QUEUED.with(|q| q.borrow_mut().mouse_pos = Some((x, y)));
+                QUEUED.with(|q| {
+                    if let Ok(mut b) = q.try_borrow_mut() {
+                        b.mouse_pos = Some((x, y));
+                    }
+                });
                 0
             }
             WM_LBUTTONDOWN => {
                 let x = (l_param as i16) as i32;
                 let y = ((l_param >> 16) as i16) as i32;
                 QUEUED.with(|q| {
-                    let mut b = q.borrow_mut();
-                    b.mouse_pos = Some((x, y));
-                    b.mouse_down = Some(true);
+                    if let Ok(mut b) = q.try_borrow_mut() {
+                        b.mouse_pos = Some((x, y));
+                        b.mouse_down = Some(true);
+                    }
                 });
                 0
             }
@@ -2483,24 +2513,34 @@ mod win32_ui {
                 let x = (l_param as i16) as i32;
                 let y = ((l_param >> 16) as i16) as i32;
                 QUEUED.with(|q| {
-                    let mut b = q.borrow_mut();
-                    b.mouse_pos = Some((x, y));
-                    b.mouse_down = Some(false);
+                    if let Ok(mut b) = q.try_borrow_mut() {
+                        b.mouse_pos = Some((x, y));
+                        b.mouse_down = Some(false);
+                    }
                 });
                 0
             }
             WM_CHAR => {
                 if let Some(ch) = char::from_u32(w_param as u32) {
-                    QUEUED.with(|q| q.borrow_mut().chars.push(ch));
+                    QUEUED.with(|q| {
+                        if let Ok(mut b) = q.try_borrow_mut() {
+                            b.chars.push(ch);
+                        }
+                    });
                 }
                 0
             }
             WM_KEYDOWN => {
-                QUEUED.with(|q| q.borrow_mut().vks.push(w_param as i32));
+                QUEUED.with(|q| {
+                    if let Ok(mut b) = q.try_borrow_mut() {
+                        b.vks.push(w_param as i32);
+                    }
+                });
                 0
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
-        }
+        }))
+        .unwrap_or(0)
     }
 
     pub struct Win32Window {

@@ -197,7 +197,7 @@ fn pprint_format(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
 
 fn pprint_print(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let formatted = pprint_format(vm, args)?;
-    if let Value::Str(s) = formatted {
+    if let Value::Str(ref s) = formatted {
         println!("{}", s);
     }
     Ok(Value::Unit)

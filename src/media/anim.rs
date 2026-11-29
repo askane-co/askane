@@ -215,10 +215,10 @@ pub fn insert_anim(anim: SpriteAnim) -> Result<i64, String> {
 }
 
 pub fn update_anim(handle: i64, dt_ms: u64) -> Result<i64, String> {
-    let slot = (handle - ANIM_HANDLE_BASE) as usize;
     if handle < ANIM_HANDLE_BASE {
         return Err(err_bad_opt(format!("invalid animation handle {}", handle)));
     }
+    let slot = (handle - ANIM_HANDLE_BASE) as usize;
     ANIM_BANK.with(|bank| {
         let mut list = bank.borrow_mut();
         let anim = list
@@ -230,10 +230,10 @@ pub fn update_anim(handle: i64, dt_ms: u64) -> Result<i64, String> {
 }
 
 pub fn get_anim_frame_idx(handle: i64) -> Result<i64, String> {
-    let slot = (handle - ANIM_HANDLE_BASE) as usize;
     if handle < ANIM_HANDLE_BASE {
         return Err(err_bad_opt(format!("invalid animation handle {}", handle)));
     }
+    let slot = (handle - ANIM_HANDLE_BASE) as usize;
     ANIM_BANK.with(|bank| {
         let list = bank.borrow();
         let anim = list
@@ -245,10 +245,10 @@ pub fn get_anim_frame_idx(handle: i64) -> Result<i64, String> {
 }
 
 pub fn get_anim_current_draw(handle: i64) -> Result<(Rc<MediaImage>, [i32; 4]), String> {
-    let slot = (handle - ANIM_HANDLE_BASE) as usize;
     if handle < ANIM_HANDLE_BASE {
         return Err(err_bad_opt(format!("invalid animation handle {}", handle)));
     }
+    let slot = (handle - ANIM_HANDLE_BASE) as usize;
     ANIM_BANK.with(|bank| {
         let list = bank.borrow();
         let anim = list

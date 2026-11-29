@@ -59,6 +59,7 @@ pub fn decode_qoi(
         let tag = data[pos];
         pos += 1;
         let mut run = 1usize;
+        let mut is_run = false;
         if tag == 0xFE {
             if pos + 3 > stream_end {
                 return Err(err_corrupt("Truncated QOI RGB opcode"));
@@ -101,6 +102,7 @@ pub fn decode_qoi(
                 }
                 0xC0 => {
                     run = ((tag & 0x3F) as usize) + 1;
+                    is_run = true;
                 }
                 _ => unreachable!(),
             }
@@ -108,12 +110,14 @@ pub fn decode_qoi(
         if idx + run > pixels {
             return Err(err_corrupt("QOI stream overruns image pixel count"));
         }
-        let hash_idx = ((px[0] as usize) * 3
-            + (px[1] as usize) * 5
-            + (px[2] as usize) * 7
-            + (px[3] as usize) * 11)
-            & 63;
-        index[hash_idx] = px;
+        if !is_run {
+            let hash_idx = ((px[0] as usize) * 3
+                + (px[1] as usize) * 5
+                + (px[2] as usize) * 7
+                + (px[3] as usize) * 11)
+                & 63;
+            index[hash_idx] = px;
+        }
 
         for k in 0..run {
             let di = (idx + k) * bpp;

@@ -162,3 +162,24 @@ locals после ошибки, instruction budget, блокировки private
    - `askane check` компилирует блоки `spec`; `askane permissions` рекурсивно учитывает `needs` и приоритет `pkg/mod.ask` перед `pkg.ask`; `askane fmt` и REPL сохраняют `b"..."` и многострочные строковые литералы.
    - `cargo test --locked`: 52/52 passed.
 
+
+## Red-team аудит и укрепление безопасности (0.20.1)
+
+1. **Файловая песочница, VFS, бандлер и кэш (`vm.rs`, `modules/fs.rs`, `modules/kv.rs`, `modules/archive.rs`, `bundle.rs`, `bytecode.rs`, `scene/cache.rs`, `main.rs`):**
+   - добавлена сквозная проверка `is_symlink_or_reparse_point` (включая Windows `FILE_ATTRIBUTE_REPARSE_POINT` `0x0400`) во всех обходах ФС, бандлере, кэшах `.askc`/`ASKAS` и `kv.compact()`;
+   - закрыт доступ песочницы на чтение, запись, удаление и обход `__askcache__`, а также запись скриптов/артефактов `.ask`, `.askc`, `.askas`, `.askpak` и dotfiles в `check_safe_write_target`;
+   - временные файлы кэшей и `kv.compact()` создаются атомарно (`create_new(true)`) со случайным суффиксом без fallback `fs::write`;
+   - режим `BundleMode::Hermetic` централизован в `resolve_read_path`/`resolve_read_path_from`, чтение архивов/кэшей медиа переведено на `vfs_read_bytes`; заблокированы смешанные ведущие слэши `/\`, `\/` и пробелы перед точкой в именах устройств Windows (`CON .txt`);
+   - в `run_pak_archive` применяются явные CLI-лимиты; в `append_csv`/`append_csv_paths` отклоняются пустые значения allowlist.
+2. **Изоляция VM, верификатор байткода и green-tasks (`vm.rs`, `value.rs`, `compiler.rs`, `bytecode.rs`, `modules/test.rs`):**
+   - внутренние вызовы `__check_needs`, `__close_resource`, `__sleep_checked` заменены на выделенные опкоды `Op::CheckNeeds`, `Op::CloseResource`, `Op::SleepChecked`, недоступные для подмены из пользовательских глобальных переменных;
+   - замыкания захватывают и пересекают политику `sandbox(...)` (`Closure.captured_policy`), а `Op::TailCall` сохраняет политику текущего фрейма на время хвостового вызова; запрещена мутация внутренних полей `__*` через `SetAttr`;
+   - в `verify_proto_depth` добавлен абстрактный анализ высоты стека, глубины `try`, инициализации локальных слотов и терминаторов;
+   - итеративный `Drop for Value` защищает нативный стек от переполнения на глубоко вложенных графах без изменения 16-байтного layout `Value`;
+   - исправлена сохранность разделяемых upvalues при переключении green-tasks (`task.yield_now()`) и введены непредсказуемые ID дескрипторов/задач/каналов.
+3. **Сеть, TLS, процессы, криптография и системный FFI (`modules/http.rs`, `platform/linux_tls.rs`, `modules/net.rs`, `modules/ws.rs`, `modules/process.rs`, `modules/crypto.rs`, `modules/hash.rs`, `modules/log.rs`, `modules/random.rs`, `gui.rs`, `audio_backend.rs`, `modules/mem.rs`, `platform/dl.rs`):**
+   - перед установлением соединений везде выполняется `VM::resolve_and_validate_addr` с блокировкой loopback, RFC1918, link-local (`169.254.0.0/16`, `fe80::/10`), ULA, CGNAT, multicast и IPv4-mapped IPv6 (кроме явного IP в `--allow-net` или `--unsafe`);
+   - в `http` запрещены framing/routing заголовки и управляющие символы, включена политика TLS 1.2+ в WinHTTP и валидация каждого hop при редиректах в Linux OpenSSL HAL с проверкой IP SAN;
+   - в `process.run()` на Windows устранён перехват `.bat`/`.cmd` из CWD (`resolve_windows_command` ищет `.exe` только по абсолютным каталогам `PATH` вне `sandbox_root`) и привязка к Job Object выполняется через `CREATE_SUSPENDED` до запуска потока;
+   - системные DLL загружаются с `LOAD_LIBRARY_SEARCH_SYSTEM32`; в `gui.rs`, `gfx.rs`, `ui.rs` добавлены `catch_unwind` и безопасный `RefCell::try_borrow`; устранены raw-pointer утечки/гонки в `gui.rs`, `audio_backend.rs` и `mem.rs` (непрозрачная таблица дескрипторов с `Drop`);
+   - устранены паники и OOM-бомбы без предварительного списания бюджета в медиакодеках, парсерах `toml`/`json`/`csv`/`lsp`, `scene`/`gltf`/`tiled`/`terrain`/`cubemap` и `buffer`.

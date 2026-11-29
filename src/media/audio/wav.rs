@@ -217,11 +217,18 @@ pub fn parse_wav_header(data: &[u8]) -> Result<WavMeta, String> {
             if channels > 2 {
                 return Err(err_unsupported("IMA ADPCM only supports 1 or 2 channels"));
             }
+            let data_bytes = (block_align as usize) - min_hdr;
+            let max_spb = 1 + (data_bytes * 2) / (channels as usize);
             let spb = if extra_val > 0 {
+                if (extra_val as usize) > max_spb {
+                    return Err(err_corrupt(format!(
+                        "WAV IMA ADPCM samples_per_block {} exceeds block capacity {}",
+                        extra_val, max_spb
+                    )));
+                }
                 extra_val
             } else {
-                let data_bytes = (block_align as usize) - min_hdr;
-                (1 + (data_bytes * 2) / (channels as usize)) as u16
+                max_spb as u16
             };
             WavFormat::ImaAdpcm {
                 block_align,
@@ -343,7 +350,14 @@ pub fn decode_wav_chunk_to_stereo(meta: &WavMeta, raw: &[u8]) -> Result<Vec<f32>
             let ba = block_align as usize;
             let num_blocks = raw.len() / ba;
             let est_frames = num_blocks.saturating_mul((samples_per_block as usize).max(1));
-            let mut out = Vec::with_capacity(est_frames.min(16_777_216) * 2);
+            let max_frames = MAX_SOUND_BYTES / 8;
+            if est_frames > max_frames {
+                return Err(err_limit(format!(
+                    "decoded IMA ADPCM sound {} frames exceeds limit",
+                    est_frames
+                )));
+            }
+            let mut out = Vec::with_capacity(est_frames * 2);
 
             for blk in raw.chunks_exact(ba) {
                 if ch == 1 {
@@ -486,7 +500,14 @@ pub fn decode_wav_sound(
             est_bytes, MAX_SOUND_BYTES
         )));
     }
-    let _tmp_raw = temp_budget_guard(budget_core, raw_frames.saturating_mul(8).min(MAX_SOUND_BYTES))?;
+    let raw_stereo_bytes = raw_frames.saturating_mul(8);
+    if raw_stereo_bytes > MAX_SOUND_BYTES {
+        return Err(err_limit(format!(
+            "source WAV decoded size {} bytes exceeds {} byte limit",
+            raw_stereo_bytes, MAX_SOUND_BYTES
+        )));
+    }
+    let _tmp_raw = temp_budget_guard(budget_core, raw_stereo_bytes)?;
     let stereo_src = decode_wav_chunk_to_stereo(&meta, raw_slice)?;
     check_deadline(deadline)?;
     let resampled = resample_stereo_linear(&stereo_src, meta.sample_rate, ENGINE_RATE, deadline)?;

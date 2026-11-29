@@ -2445,8 +2445,17 @@ impl Parser {
             if !self.check(&TokenKind::RBrace) {
                 loop {
                     let key_span = self.current_span();
+                    let next_is_colon = matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::Colon)
+                    );
                     let key = match self.peek_kind().clone() {
                         TokenKind::Ident(name) => {
+                            self.advance();
+                            Expr::Str(name, key_span)
+                        }
+                        ref tok if next_is_colon && Self::keyword_as_name(tok).is_some() => {
+                            let name = Self::keyword_as_name(tok).unwrap().to_string();
                             self.advance();
                             Expr::Str(name, key_span)
                         }
@@ -2937,19 +2946,44 @@ impl Parser {
         }
     }
 
+    fn keyword_as_name(kind: &TokenKind) -> Option<&'static str> {
+        match kind {
+            TokenKind::Let => Some("let"),
+            TokenKind::Fn => Some("fn"),
+            TokenKind::Struct => Some("struct"),
+            TokenKind::If => Some("if"),
+            TokenKind::Else => Some("else"),
+            TokenKind::Match => Some("match"),
+            TokenKind::While => Some("while"),
+            TokenKind::Loop => Some("loop"),
+            TokenKind::For => Some("for"),
+            TokenKind::In => Some("in"),
+            TokenKind::Import => Some("import"),
+            TokenKind::From => Some("from"),
+            TokenKind::Pub => Some("pub"),
+            TokenKind::As => Some("as"),
+            TokenKind::Return => Some("return"),
+            TokenKind::Break => Some("break"),
+            TokenKind::Continue => Some("continue"),
+            TokenKind::Try => Some("try"),
+            TokenKind::Catch => Some("catch"),
+            TokenKind::Throw => Some("throw"),
+            TokenKind::Recover => Some("recover"),
+            TokenKind::Unit => Some("unit"),
+            TokenKind::Bool(true) => Some("true"),
+            TokenKind::Bool(false) => Some("false"),
+            _ => None,
+        }
+    }
+
     fn expect_attr_name(&mut self, msg: &str) -> Result<String, String> {
         let span = self.current_span();
         let name = match self.peek_kind().clone() {
             TokenKind::Ident(s) => s,
-            TokenKind::Struct => "struct".to_string(),
-            TokenKind::Match => "match".to_string(),
-            TokenKind::In => "in".to_string(),
-            TokenKind::For => "for".to_string(),
-            TokenKind::Try => "try".to_string(),
-            TokenKind::Catch => "catch".to_string(),
-            TokenKind::Loop => "loop".to_string(),
-            TokenKind::As => "as".to_string(),
-            _ => return Err(format!("[{}:{}] {}", span.line, span.col, msg)),
+            ref tok => match Self::keyword_as_name(tok) {
+                Some(kw) => kw.to_string(),
+                None => return Err(format!("[{}:{}] {}", span.line, span.col, msg)),
+            },
         };
         self.advance();
         Ok(name)

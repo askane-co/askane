@@ -502,6 +502,7 @@ mod x11_gfx {
     struct X11State {
         session: X11Session,
         keys: [bool; 256],
+        latched_keys: [bool; 256],
         mouse_x: i32,
         mouse_y: i32,
     }
@@ -518,6 +519,7 @@ mod x11_gfx {
             *w.borrow_mut() = Some(X11State {
                 session,
                 keys: [false; 256],
+                latched_keys: [false; 256],
                 mouse_x: 0,
                 mouse_y: 0,
             });
@@ -545,6 +547,7 @@ mod x11_gfx {
 
     pub fn pump_events() -> bool {
         let mut close_now = false;
+        let mut resize_to: Option<(i32, i32)> = None;
         X11_WIN.with(|w| {
             let mut b = w.borrow_mut();
             let Some(st) = b.as_mut() else {
@@ -560,6 +563,7 @@ mod x11_gfx {
                         if let Some(vk) = x11_keycode_to_vk(keycode) {
                             if (0..256).contains(&vk) {
                                 st.keys[vk as usize] = true;
+                                st.latched_keys[vk as usize] = true;
                             }
                         }
                     }
@@ -583,6 +587,7 @@ mod x11_gfx {
                         };
                         if let Some(idx) = vk {
                             st.keys[idx] = true;
+                            st.latched_keys[idx] = true;
                         }
                     }
                     X11Event::ButtonRelease { button, x, y } => {
@@ -602,7 +607,12 @@ mod x11_gfx {
                         st.mouse_x = x as i32;
                         st.mouse_y = y as i32;
                     }
-                    X11Event::Expose | X11Event::Configure { .. } | X11Event::None => {}
+                    X11Event::Configure { width, height } => {
+                        let nw = (width as i32).clamp(1, 4096);
+                        let nh = (height as i32).clamp(1, 4096);
+                        resize_to = Some((nw, nh));
+                    }
+                    X11Event::Expose | X11Event::None => {}
                 }
             }
         });
@@ -613,6 +623,17 @@ mod x11_gfx {
                     st.open = false;
                 }
                 return false;
+            }
+            if let (Some((nw, nh)), Some(st)) = (resize_to, b.as_mut()) {
+                if nw != st.width || nh != st.height {
+                    let target = (nw as usize).saturating_mul(nh as usize);
+                    if target <= 4096 * 4096 {
+                        st.width = nw;
+                        st.height = nh;
+                        st.buffer.resize(target, 0);
+                        st.depth = None;
+                    }
+                }
             }
             b.as_ref().is_some_and(|s| s.open)
         })
@@ -627,14 +648,54 @@ mod x11_gfx {
             if !state.open {
                 return Ok(());
             }
-            state.texts.clear();
+            let bw = state.width;
+            let bh = state.height;
+            let clip = crate::surface::effective_clip(bw, bh, state.clip);
+            for t in state.texts.drain(..) {
+                let r = t.color_bgr & 0xFF;
+                let g = (t.color_bgr >> 8) & 0xFF;
+                let b = (t.color_bgr >> 16) & 0xFF;
+                let argb = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                let text = String::from_utf16_lossy(&t.text);
+                let mut cx = t.x;
+                let mut cy = t.y;
+                for ch in text.chars() {
+                    if ch == '\n' {
+                        cx = t.x;
+                        cy += crate::font_bitmap::BITMAP_CELL_H;
+                        continue;
+                    }
+                    let glyph = crate::font_bitmap::glyph_8x16(ch as u32);
+                    for (row_idx, &bits) in glyph.iter().enumerate() {
+                        if bits == 0 {
+                            continue;
+                        }
+                        let py = cy + row_idx as i32;
+                        for col_idx in 0..8i32 {
+                            if (bits & (0x80u8 >> col_idx)) != 0 {
+                                crate::surface::put_pixel_clipped(
+                                    &mut state.buffer,
+                                    bw,
+                                    clip,
+                                    cx + col_idx,
+                                    py,
+                                    argb,
+                                );
+                            }
+                        }
+                    }
+                    cx += crate::font_bitmap::BITMAP_CELL_W;
+                }
+            }
             let keys_snap = X11_WIN.with(|w| {
                 let mut b = w.borrow_mut();
                 let x11 = b
                     .as_mut()
                     .ok_or_else(|| "No active gfx X11 session".to_string())?;
                 x11.session.present(state.width, state.height, &state.buffer)?;
-                Ok::<[bool; 256], String>(x11.keys)
+                let snap = x11.keys;
+                x11.latched_keys = [false; 256];
+                Ok::<[bool; 256], String>(snap)
             })?;
             super::gfx_state::PREV_KEYS.with(|pk| *pk.borrow_mut() = keys_snap);
             Ok(())
@@ -676,7 +737,12 @@ mod x11_gfx {
         if !(0..256).contains(&vk) {
             return false;
         }
-        key_down(vk) && !super::gfx_state::PREV_KEYS.with(|pk| pk.borrow()[vk as usize])
+        let latched = X11_WIN.with(|w| {
+            w.borrow()
+                .as_ref()
+                .is_some_and(|x11| x11.latched_keys[vk as usize])
+        });
+        (key_down(vk) || latched) && !super::gfx_state::PREV_KEYS.with(|pk| pk.borrow()[vk as usize])
     }
 }
 
@@ -852,6 +918,13 @@ mod win32_gfx {
     }
 
     unsafe fn paint_state_to_hdc(state: &super::gfx_state::FrameState, hdc: Hdc) {
+        if state.width <= 0 || state.height <= 0 {
+            return;
+        }
+        let needed = (state.width as usize).saturating_mul(state.height as usize);
+        if state.buffer.len() < needed {
+            return;
+        }
         let bmi = BitmapInfo {
             bmi_header: BitmapInfoHeader {
                 bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
@@ -898,13 +971,14 @@ mod win32_gfx {
         w_param: usize,
         l_param: isize,
     ) -> isize {
-        match msg {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
             WM_PAINT => {
                 unsafe {
                     let mut ps: PaintStruct = std::mem::zeroed();
                     let hdc = BeginPaint(hwnd, &mut ps);
                     if !hdc.is_null() {
-                        let matches = WIN32_HWND.with(|h| *h.borrow() == hwnd);
+                        let matches =
+                            WIN32_HWND.with(|h| h.try_borrow().map(|b| *b == hwnd).unwrap_or(false));
                         if matches {
                             super::gfx_state::FRAME.with(|w| {
                                 if let Ok(borrow) = w.try_borrow() {
@@ -922,7 +996,8 @@ mod win32_gfx {
                 0
             }
             WM_CLOSE | WM_DESTROY => {
-                let matches = WIN32_HWND.with(|h| *h.borrow() == hwnd);
+                let matches =
+                    WIN32_HWND.with(|h| h.try_borrow().map(|b| *b == hwnd).unwrap_or(false));
                 if matches {
                     super::gfx_state::FRAME.with(|w| {
                         if let Ok(mut borrow) = w.try_borrow_mut() {
@@ -932,7 +1007,11 @@ mod win32_gfx {
                         }
                     });
                     if msg == WM_DESTROY {
-                        WIN32_HWND.with(|h| *h.borrow_mut() = std::ptr::null_mut());
+                        WIN32_HWND.with(|h| {
+                            if let Ok(mut b) = h.try_borrow_mut() {
+                                *b = std::ptr::null_mut();
+                            }
+                        });
                     }
                 }
                 if msg == WM_CLOSE {
@@ -944,7 +1023,8 @@ mod win32_gfx {
                 0
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
-        }
+        }))
+        .unwrap_or(0)
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -3648,29 +3728,76 @@ fn gfx_font_load_bmfont(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         }
     };
     gfx_state::bind_budget(vm.budget_core());
-    let fnt_resolved = vm.resolve_read_path(path)?;
-    let fnt_file = std::fs::File::open(&fnt_resolved)
-        .map_err(|e| format!("gfx.font_load_bmfont('{}'): {}", path, e))?;
-    let mut fnt_bytes = Vec::new();
-    fnt_file
-        .take(crate::font_bmfont::MAX_FNT_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut fnt_bytes)
-        .map_err(|e| format!("gfx.font_load_bmfont('{}'): {}", path, e))?;
-    if fnt_bytes.len() > crate::font_bmfont::MAX_FNT_FILE_BYTES {
-        return Err("gfx.font_load_bmfont(): .fnt file exceeds 2 MiB limit".to_string());
-    }
+    let (fnt_bytes, disk_base_dir, pak_base_dir) = match vm.vfs_read_bytes(path)? {
+        crate::bundle::VfsRead::PakBytes(b) => {
+            if b.len() > crate::font_bmfont::MAX_FNT_FILE_BYTES {
+                return Err("gfx.font_load_bmfont(): .fnt file exceeds 2 MiB limit".to_string());
+            }
+            let pdir = std::path::Path::new(path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            (b, None, Some(pdir))
+        }
+        crate::bundle::VfsRead::DiskPath(fnt_resolved) => {
+            let fnt_file = std::fs::File::open(&fnt_resolved)
+                .map_err(|e| format!("gfx.font_load_bmfont('{}'): {}", path, e))?;
+            let mut fnt_bytes = Vec::new();
+            fnt_file
+                .take(crate::font_bmfont::MAX_FNT_FILE_BYTES as u64 + 1)
+                .read_to_end(&mut fnt_bytes)
+                .map_err(|e| format!("gfx.font_load_bmfont('{}'): {}", path, e))?;
+            if fnt_bytes.len() > crate::font_bmfont::MAX_FNT_FILE_BYTES {
+                return Err("gfx.font_load_bmfont(): .fnt file exceeds 2 MiB limit".to_string());
+            }
+            let base_dir = fnt_resolved
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| vm.sandbox_root().clone());
+            (fnt_bytes, Some(base_dir), None)
+        }
+    };
     let fnt_text = std::str::from_utf8(&fnt_bytes)
         .map_err(|_| "gfx.font_load_bmfont(): .fnt file must be valid UTF-8 ASCII".to_string())?;
-    let base_dir = fnt_resolved
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| vm.sandbox_root().clone());
 
-    let bmfont = crate::font_bmfont::parse_bmfont_ascii(fnt_text, Some(vm.budget_core()), |_, file| {
-        let resolved_page = vm.resolve_read_path_from(&base_dir, file)?;
+    let budget_core = vm.budget_core().clone();
+    let bmfont = crate::font_bmfont::parse_bmfont_ascii(fnt_text, Some(&budget_core), |_, file| {
+        const LIMIT: usize = 32 * 1024 * 1024;
+        if let Some(ref pdir) = pak_base_dir {
+            let joined = if pdir.is_empty() {
+                file.to_string()
+            } else {
+                format!("{}/{}", pdir, file)
+            };
+            match vm.vfs_read_bytes(&joined)? {
+                crate::bundle::VfsRead::PakBytes(bytes) => {
+                    if bytes.len() > LIMIT {
+                        return Err("BMFont page image exceeds 32 MiB limit".to_string());
+                    }
+                    return crate::font_bmfont::decode_page_bytes_r8(
+                        &bytes,
+                        std::path::Path::new(&joined),
+                    );
+                }
+                crate::bundle::VfsRead::DiskPath(p) => {
+                    let page_file = std::fs::File::open(&p)
+                        .map_err(|e| format!("gfx.font_load_bmfont page '{}': {}", file, e))?;
+                    let mut bytes = Vec::new();
+                    page_file
+                        .take(LIMIT as u64 + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| format!("gfx.font_load_bmfont page '{}': {}", file, e))?;
+                    if bytes.len() > LIMIT {
+                        return Err("BMFont page image exceeds 32 MiB limit".to_string());
+                    }
+                    return crate::font_bmfont::decode_page_bytes_r8(&bytes, &p);
+                }
+            }
+        }
+        let base_dir = disk_base_dir.as_deref().unwrap_or_else(|| vm.sandbox_root());
+        let resolved_page = vm.resolve_read_path_from(base_dir, file)?;
         let page_file = std::fs::File::open(&resolved_page)
             .map_err(|e| format!("gfx.font_load_bmfont page '{}': {}", file, e))?;
-        const LIMIT: usize = 32 * 1024 * 1024;
         let mut bytes = Vec::new();
         page_file
             .take(LIMIT as u64 + 1)

@@ -132,10 +132,17 @@ pub(crate) fn str_replace(vm: &mut VM, args: &[Value]) -> Result<Value, String> 
     }
     let mut out = String::new();
     let mut last = 0;
+    let mut charged = 0usize;
     for (idx, _) in text.match_indices(from) {
         let seg = &text[last..idx];
-        if out.len().saturating_add(seg.len()).saturating_add(to.len()) > MAX_OUT {
+        let next_len = out.len().saturating_add(seg.len()).saturating_add(to.len());
+        if next_len > MAX_OUT {
             return Err("strings.replace() output exceeds 64 MiB limit".to_string());
+        }
+        if next_len.saturating_sub(charged) >= 4096 {
+            vm.charge_alloc(next_len - charged)?;
+            vm.check_timeout()?;
+            charged = next_len;
         }
         out.push_str(seg);
         out.push_str(to);
@@ -146,7 +153,10 @@ pub(crate) fn str_replace(vm: &mut VM, args: &[Value]) -> Result<Value, String> 
         return Err("strings.replace() output exceeds 64 MiB limit".to_string());
     }
     out.push_str(tail);
-    vm.charge_alloc(out.len())?;
+    let rem = out.len().saturating_sub(charged);
+    if rem > 0 {
+        vm.charge_alloc(rem)?;
+    }
     Ok(Value::from_str(out))
 }
 
@@ -376,7 +386,11 @@ pub(crate) fn str_join(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let sep = expect_str(&args[1], "join")?;
     const MAX_OUT: usize = 64 * 1024 * 1024;
     let mut out = String::new();
+    let mut charged = 0usize;
     for (i, v) in list.borrow().iter().enumerate() {
+        if i & 1023 == 0 {
+            vm.check_timeout()?;
+        }
         if i > 0 {
             if out.len().saturating_add(sep.len()) > MAX_OUT {
                 return Err("strings.join() output exceeds 64 MiB limit".to_string());
@@ -384,12 +398,20 @@ pub(crate) fn str_join(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             out.push_str(sep);
         }
         let s = format!("{}", v);
-        if out.len().saturating_add(s.len()) > MAX_OUT {
+        let next_len = out.len().saturating_add(s.len());
+        if next_len > MAX_OUT {
             return Err("strings.join() output exceeds 64 MiB limit".to_string());
+        }
+        if next_len.saturating_sub(charged) >= 4096 {
+            vm.charge_alloc(next_len - charged)?;
+            charged = next_len;
         }
         out.push_str(&s);
     }
-    vm.charge_alloc(out.len())?;
+    let rem = out.len().saturating_sub(charged);
+    if rem > 0 {
+        vm.charge_alloc(rem)?;
+    }
     vm.charge_work((out.len() as u64) / 64 + 1)?;
     Ok(Value::from_str(out))
 }

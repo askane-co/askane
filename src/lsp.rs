@@ -280,11 +280,20 @@ impl<'a> JsonParser<'a> {
                     other => return Err(format!("Invalid JSON escape \\{}", other as char)),
                 }
             } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..])
+                let start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let b = self.bytes[self.pos];
+                    if b == b'"' || b == b'\\' {
+                        break;
+                    }
+                    if b < 0x20 {
+                        return Err("Unescaped control character in JSON string".to_string());
+                    }
+                    self.pos += 1;
+                }
+                let s = std::str::from_utf8(&self.bytes[start..self.pos])
                     .map_err(|_| "Invalid UTF-8 in JSON string".to_string())?;
-                let ch = s.chars().next().unwrap();
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                out.push_str(s);
             }
         }
         Err("Unterminated JSON string".to_string())
@@ -312,14 +321,16 @@ pub fn parse_json(src: &str) -> Result<JsonVal, String> {
 }
 
 pub fn read_lsp_frame<R: BufRead>(r: &mut R) -> Result<Option<String>, String> {
+    const MAX_HEADER_LINE_BYTES: usize = 8192;
     let mut content_length: Option<usize> = None;
-    let mut line = String::new();
+    let mut line_buf = Vec::with_capacity(128);
     let mut header_count = 0usize;
 
     loop {
-        line.clear();
-        let n = r
-            .read_line(&mut line)
+        line_buf.clear();
+        let mut limited = std::io::Read::take(&mut *r, (MAX_HEADER_LINE_BYTES + 1) as u64);
+        let n = limited
+            .read_until(b'\n', &mut line_buf)
             .map_err(|e| format!("LSP header read error: {}", e))?;
         if n == 0 {
             if header_count == 0 {
@@ -327,6 +338,11 @@ pub fn read_lsp_frame<R: BufRead>(r: &mut R) -> Result<Option<String>, String> {
             }
             return Err("Unexpected EOF while reading LSP headers".to_string());
         }
+        if line_buf.len() > MAX_HEADER_LINE_BYTES {
+            return Err("LSP header line exceeds 8 KiB limit".to_string());
+        }
+        let line = String::from_utf8(line_buf.clone())
+            .map_err(|_| "LSP header is not valid UTF-8".to_string())?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -408,22 +424,24 @@ pub fn char_index_for_utf16_col(line_text: &str, utf16_col: u32) -> usize {
 
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let raw = uri.strip_prefix("file:///").or_else(|| uri.strip_prefix("file://"))?;
-    let mut decoded = String::with_capacity(raw.len());
+    let mut raw_bytes = Vec::with_capacity(raw.len());
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
                 if let Ok(v) = u8::from_str_radix(hex, 16) {
-                    decoded.push(v as char);
+                    raw_bytes.push(v);
                     i += 3;
                     continue;
                 }
             }
         }
-        decoded.push(bytes[i] as char);
+        raw_bytes.push(bytes[i]);
         i += 1;
     }
+    #[allow(unused_mut)]
+    let mut decoded = String::from_utf8(raw_bytes).ok()?;
     #[cfg(not(windows))]
     if uri.starts_with("file:///") && !decoded.starts_with('/') {
         decoded.insert(0, '/');
@@ -535,13 +553,43 @@ fn summarize_document(source: &str) -> DocSummary {
     }
 }
 
-fn span_point_range(source: &str, line1: usize, col1: usize, name_len: usize) -> JsonVal {
+fn ident_selection_range(
+    source: &str,
+    line1: usize,
+    col1: usize,
+    name: &str,
+) -> (JsonVal, JsonVal) {
     let l0 = line1.saturating_sub(1);
     let line_text = source.lines().nth(l0).unwrap_or("");
     let c0 = col1.saturating_sub(1);
-    let s16 = utf16_col_for_char_index(line_text, c0);
-    let e16 = utf16_col_for_char_index(line_text, c0 + name_len.max(1));
-    lsp_range(l0 as u32, s16, l0 as u32, e16)
+    let name_chars = name.chars().count().max(1);
+    let line_chars: Vec<char> = line_text.chars().collect();
+    let start_s16 = utf16_col_for_char_index(line_text, c0);
+    let end_line_u16 = utf16_col_for_char_index(line_text, line_chars.len().max(c0 + name_chars));
+
+    // Locate identifier name on the declaration line starting at or after c0
+    let name_vec: Vec<char> = name.chars().collect();
+    let mut sel_c0 = c0;
+    if !name_vec.is_empty() && line_chars.len() >= name_vec.len() {
+        for pos in c0..=line_chars.len() - name_vec.len() {
+            if line_chars[pos..pos + name_vec.len()] == name_vec[..] {
+                let left_ok = pos == 0
+                    || !(line_chars[pos - 1].is_ascii_alphanumeric() || line_chars[pos - 1] == '_');
+                let right_pos = pos + name_vec.len();
+                let right_ok = right_pos == line_chars.len()
+                    || !(line_chars[right_pos].is_ascii_alphanumeric() || line_chars[right_pos] == '_');
+                if left_ok && right_ok {
+                    sel_c0 = pos;
+                    break;
+                }
+            }
+        }
+    }
+    let sel_s16 = utf16_col_for_char_index(line_text, sel_c0);
+    let sel_e16 = utf16_col_for_char_index(line_text, sel_c0 + name_chars);
+    let full = lsp_range(l0 as u32, start_s16.min(sel_s16), l0 as u32, end_line_u16.max(sel_e16));
+    let sel = lsp_range(l0 as u32, sel_s16, l0 as u32, sel_e16);
+    (full, sel)
 }
 
 fn collect_program_summary(
@@ -586,12 +634,12 @@ fn collect_program_summary(
                 if seen_idents.insert(name.clone()) {
                     local_idents.push(name.clone());
                 }
-                let r = span_point_range(source, span.line, span.col, name.chars().count());
+                let (r, sel) = ident_selection_range(source, span.line, span.col, name);
                 symbols.push(JsonVal::Obj(vec![
                     ("name".to_string(), JsonVal::Str(name.clone())),
                     ("kind".to_string(), JsonVal::Num("12".to_string())), // Function
-                    ("range".to_string(), r.clone()),
-                    ("selectionRange".to_string(), r),
+                    ("range".to_string(), r),
+                    ("selectionRange".to_string(), sel),
                 ]));
             }
             Stmt::StructDecl {
@@ -611,25 +659,20 @@ fn collect_program_summary(
                 }
                 let mut children = Vec::new();
                 for m in methods {
-                    let mr = span_point_range(
-                        source,
-                        m.span.line,
-                        m.span.col,
-                        m.name.chars().count(),
-                    );
+                    let (mr, msel) = ident_selection_range(source, m.span.line, m.span.col, &m.name);
                     children.push(JsonVal::Obj(vec![
                         ("name".to_string(), JsonVal::Str(m.name.clone())),
                         ("kind".to_string(), JsonVal::Num("6".to_string())), // Method
-                        ("range".to_string(), mr.clone()),
-                        ("selectionRange".to_string(), mr),
+                        ("range".to_string(), mr),
+                        ("selectionRange".to_string(), msel),
                     ]));
                 }
-                let sr = span_point_range(source, span.line, span.col, name.chars().count());
+                let (sr, ssel) = ident_selection_range(source, span.line, span.col, name);
                 symbols.push(JsonVal::Obj(vec![
                     ("name".to_string(), JsonVal::Str(name.clone())),
                     ("kind".to_string(), JsonVal::Num("23".to_string())), // Struct
-                    ("range".to_string(), sr.clone()),
-                    ("selectionRange".to_string(), sr),
+                    ("range".to_string(), sr),
+                    ("selectionRange".to_string(), ssel),
                     ("children".to_string(), JsonVal::Arr(children)),
                 ]));
             }
@@ -641,29 +684,24 @@ fn collect_program_summary(
                 if seen_idents.insert(name.clone()) {
                     local_idents.push(name.clone());
                 }
-                let lr = span_point_range(
-                    source,
-                    name_span.line,
-                    name_span.col,
-                    name.chars().count(),
-                );
+                let (lr, lsel) = ident_selection_range(source, name_span.line, name_span.col, name);
                 symbols.push(JsonVal::Obj(vec![
                     ("name".to_string(), JsonVal::Str(name.clone())),
                     ("kind".to_string(), JsonVal::Num("13".to_string())), // Variable
-                    ("range".to_string(), lr.clone()),
-                    ("selectionRange".to_string(), lr),
+                    ("range".to_string(), lr),
+                    ("selectionRange".to_string(), lsel),
                 ]));
             }
             Stmt::Spec { name, span, .. } => {
-                let sr = span_point_range(source, span.line, span.col, name.chars().count());
+                let (sr, ssel) = ident_selection_range(source, span.line, span.col, name);
                 symbols.push(JsonVal::Obj(vec![
                     (
                         "name".to_string(),
                         JsonVal::Str(format!("spec \"{}\"", name)),
                     ),
                     ("kind".to_string(), JsonVal::Num("12".to_string())),
-                    ("range".to_string(), sr.clone()),
-                    ("selectionRange".to_string(), sr),
+                    ("range".to_string(), sr),
+                    ("selectionRange".to_string(), ssel),
                 ]));
             }
             _ => {}
@@ -854,7 +892,7 @@ fn handle_hover(source: &str, line0: u32, u16_char: u32) -> JsonVal {
     )])
 }
 
-fn handle_formatting(source: &str) -> JsonVal {
+fn handle_formatting(source: &str, tab_size: usize) -> JsonVal {
     let Ok(tokens) = Lexer::new(source).tokenize() else {
         return JsonVal::Arr(Vec::new());
     };
@@ -862,13 +900,19 @@ fn handle_formatting(source: &str) -> JsonVal {
     if parser.parse_program().is_err() {
         return JsonVal::Arr(Vec::new());
     }
-    let formatted = crate::format_askane_source_with_indent(source, 4);
+    let indent = tab_size.clamp(1, 16);
+    let formatted = crate::format_askane_source_with_indent(source, indent);
     if formatted == source {
         return JsonVal::Arr(Vec::new());
     }
     let line_count = source.split('\n').count();
     let last_line_0 = line_count.saturating_sub(1) as u32;
-    let last_line_text = source.split('\n').last().unwrap_or("");
+    let last_line_text = source
+        .split('\n')
+        .last()
+        .unwrap_or("")
+        .strip_suffix('\r')
+        .unwrap_or_else(|| source.split('\n').last().unwrap_or(""));
     let last_u16 = utf16_col_for_char_index(last_line_text, last_line_text.chars().count());
     JsonVal::Arr(vec![JsonVal::Obj(vec![
         (
@@ -1175,8 +1219,14 @@ pub fn serve_lsp_io<R: BufRead, W: Write + Send>(mut input: R, output: W) -> Res
                         .and_then(|td| td.obj_get("uri"))
                         .and_then(|v| v.as_str())
                     {
+                        let tab_size = params
+                            .and_then(|p| p.obj_get("options"))
+                            .and_then(|o| o.obj_get("tabSize"))
+                            .and_then(|v| v.as_i64())
+                            .map(|n| n.clamp(1, 16) as usize)
+                            .unwrap_or(4);
                         if let Some(src) = docs.get(uri) {
-                            handle_formatting(src)
+                            handle_formatting(src, tab_size)
                         } else {
                             JsonVal::Arr(Vec::new())
                         }

@@ -38,15 +38,25 @@ fn get_delimiter(arg: Option<&Value>, fn_name: &str) -> Result<char, String> {
     }
 }
 
-fn parse_csv_rows(text: &str, delim: char) -> Result<Vec<Vec<String>>, String> {
+fn parse_csv_rows(vm: &mut VM, text: &str, delim: char) -> Result<Vec<Vec<String>>, String> {
+    if text.len() > 32 * 1024 * 1024 {
+        return Err("csv: input exceeds 32 MiB limit".to_string());
+    }
+    vm.charge_work((text.len() as u64) / 32 + 1)?;
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
     let mut in_quotes = false;
     let mut at_field_start = true;
     let mut chars = text.chars().peekable();
+    let mut pending_alloc = 0usize;
+    let mut steps = 0usize;
 
     while let Some(c) = chars.next() {
+        steps += 1;
+        if (steps & 4095) == 0 {
+            vm.check_timeout()?;
+        }
         if in_quotes {
             if c == '"' {
                 if chars.peek() == Some(&'"') {
@@ -62,11 +72,21 @@ fn parse_csv_rows(text: &str, delim: char) -> Result<Vec<Vec<String>>, String> {
             in_quotes = true;
             at_field_start = false;
         } else if c == delim {
+            pending_alloc = pending_alloc.saturating_add(field.len() + 40);
+            if pending_alloc >= 4096 {
+                vm.charge_alloc(pending_alloc)?;
+                pending_alloc = 0;
+            }
             row.push(std::mem::take(&mut field));
             at_field_start = true;
         } else if c == '\r' || c == '\n' {
             if c == '\r' && chars.peek() == Some(&'\n') {
                 chars.next();
+            }
+            pending_alloc = pending_alloc.saturating_add(field.len() + 64);
+            if pending_alloc >= 4096 {
+                vm.charge_alloc(pending_alloc)?;
+                pending_alloc = 0;
             }
             row.push(std::mem::take(&mut field));
             rows.push(std::mem::take(&mut row));
@@ -80,13 +100,17 @@ fn parse_csv_rows(text: &str, delim: char) -> Result<Vec<Vec<String>>, String> {
         return Err("csv: unterminated quoted field".to_string());
     }
     if !at_field_start || !row.is_empty() {
+        pending_alloc = pending_alloc.saturating_add(field.len() + 64);
         row.push(field);
         rows.push(row);
+    }
+    if pending_alloc > 0 {
+        vm.charge_alloc(pending_alloc)?;
     }
     Ok(rows)
 }
 
-fn csv_parse(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn csv_parse(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.is_empty() || args.len() > 2 {
         return Err("csv.parse() expects (text, [delimiter])".to_string());
     }
@@ -100,7 +124,7 @@ fn csv_parse(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         }
     };
     let delim = get_delimiter(args.get(1), "parse")?;
-    let rows = parse_csv_rows(text, delim)?;
+    let rows = parse_csv_rows(vm, text, delim)?;
     let out: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -111,7 +135,7 @@ fn csv_parse(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     Ok(Value::List(Rc::new(RefCell::new(out))))
 }
 
-fn csv_parse_dicts(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn csv_parse_dicts(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.is_empty() || args.len() > 2 {
         return Err("csv.parse_dicts() expects (text, [delimiter])".to_string());
     }
@@ -125,13 +149,17 @@ fn csv_parse_dicts(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         }
     };
     let delim = get_delimiter(args.get(1), "parse_dicts")?;
-    let mut rows = parse_csv_rows(text, delim)?;
+    let mut rows = parse_csv_rows(vm, text, delim)?;
     if rows.is_empty() {
         return Ok(Value::List(Rc::new(RefCell::new(Vec::new()))));
     }
     let headers = rows.remove(0);
     let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
+    for (r_idx, row) in rows.into_iter().enumerate() {
+        if r_idx & 255 == 0 {
+            vm.check_timeout()?;
+        }
+        vm.charge_alloc(headers.len().saturating_mul(48).saturating_add(64))?;
         let mut map = new_dict_with_capacity(headers.len());
         for (idx, h) in headers.iter().enumerate() {
             let val = row.get(idx).cloned().unwrap_or_default();
@@ -142,7 +170,7 @@ fn csv_parse_dicts(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     Ok(Value::List(Rc::new(RefCell::new(out))))
 }
 
-fn csv_stringify(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn csv_stringify(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.is_empty() || args.len() > 2 {
         return Err("csv.stringify() expects (rows, [delimiter])".to_string());
     }
@@ -156,8 +184,13 @@ fn csv_stringify(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         }
     };
     let delim = get_delimiter(args.get(1), "stringify")?;
-    let mut lines = Vec::new();
-    for row_val in rows.borrow().iter() {
+    const MAX_CSV_OUT: usize = 32 * 1024 * 1024;
+    let mut out = String::new();
+    let mut charged = 0usize;
+    for (r_idx, row_val) in rows.borrow().iter().enumerate() {
+        if r_idx & 255 == 0 {
+            vm.check_timeout()?;
+        }
         let row = match row_val {
             Value::List(r) => r,
             other => {
@@ -167,16 +200,40 @@ fn csv_stringify(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
                 ));
             }
         };
-        let mut cells = Vec::new();
-        for cell_val in row.borrow().iter() {
+        if r_idx > 0 {
+            out.push('\n');
+        }
+        for (c_idx, cell_val) in row.borrow().iter().enumerate() {
+            if c_idx > 0 {
+                out.push(delim);
+            }
             let s = format!("{}", cell_val);
             if s.contains(delim) || s.contains('"') || s.contains('\n') || s.contains('\r') {
-                cells.push(format!("\"{}\"", s.replace('"', "\"\"")));
+                out.push('"');
+                for ch in s.chars() {
+                    if ch == '"' {
+                        out.push_str("\"\"");
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                out.push('"');
             } else {
-                cells.push(s);
+                out.push_str(&s);
+            }
+            if out.len() > MAX_CSV_OUT {
+                return Err("csv.stringify(): output exceeds 32 MiB limit".to_string());
+            }
+            if out.len().saturating_sub(charged) >= 4096 {
+                vm.charge_alloc(out.len() - charged)?;
+                charged = out.len();
             }
         }
-        lines.push(cells.join(&delim.to_string()));
     }
-    Ok(Value::from_str(lines.join("\n")))
+    let rem = out.len().saturating_sub(charged);
+    if rem > 0 {
+        vm.charge_alloc(rem)?;
+    }
+    vm.charge_work((out.len() as u64) / 64 + 1)?;
+    Ok(Value::from_str(out))
 }

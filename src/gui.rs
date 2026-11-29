@@ -164,6 +164,11 @@ pub(crate) fn gui_flag_allowed(flag: &str) -> bool {
             || flag == "--allow-write"
             || flag == "--allow-env"
             || flag == "--unsafe"
+            || flag == "--deterministic"
+            || flag == "--no-cache"
+            || flag == "--profile"
+            || flag == "--bundle-mode=hermetic"
+            || flag == "--bundle-mode=overlay"
             || flag.starts_with("--allow-net=")
             || flag.starts_with("--allow-read=")
             || flag.starts_with("--allow-write=")
@@ -233,12 +238,15 @@ mod win32_gui {
         PermissionFlagsState, ProjectTreeItem, compose_permission_flags, find_project_root_for,
         parse_error_line_col, scan_project_tree,
     };
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::fs::{self, OpenOptions};
     use std::io::Write;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     type Hwnd = *mut c_void;
     type Hinstance = *mut c_void;
@@ -331,8 +339,11 @@ mod win32_gui {
     const RDW_ALLCHILDREN: u32 = 0x0080;
 
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
@@ -416,6 +427,7 @@ mod win32_gui {
     const ID_CHK_EXEC: usize = 134;
     const ID_CHK_INPUT: usize = 135;
     const ID_CHK_CLIP: usize = 136;
+    const ID_CHK_AUDIO: usize = 137;
 
     const ID_EDIT_FIND: usize = 140;
     const ID_EDIT_REPL: usize = 141;
@@ -701,8 +713,19 @@ mod win32_gui {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(lpModuleName: *const u16) -> Hinstance;
-        fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(lpLibFileName: *const u16, hFile: Handle, dwFlags: u32) -> *mut c_void;
         fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *const c_void;
+        fn GetCurrentProcess() -> Handle;
+        fn DuplicateHandle(
+            hSourceProcessHandle: Handle,
+            hSourceHandle: Handle,
+            hTargetProcessHandle: Handle,
+            lpTargetHandle: *mut Handle,
+            dwDesiredAccess: u32,
+            bInheritHandle: i32,
+            dwOptions: u32,
+        ) -> i32;
+        fn ResumeThread(hThread: Handle) -> u32;
         fn CreatePipe(
             hReadPipe: *mut Handle,
             hWritePipe: *mut Handle,
@@ -799,17 +822,23 @@ mod win32_gui {
     }
 
     fn apply_dwm_dark_titlebar(hwnd: Hwnd, dark: bool) {
-        let dll = to_wide("dwmapi.dll");
-        let hmod = unsafe { LoadLibraryW(dll.as_ptr()) };
-        if hmod.is_null() {
-            return;
-        }
-        let proc = unsafe { GetProcAddress(hmod, b"DwmSetWindowAttribute\0".as_ptr()) };
-        if proc.is_null() {
-            return;
-        }
         type FnDwm = unsafe extern "system" fn(Hwnd, u32, *const c_void, u32) -> i32;
-        let func: FnDwm = unsafe { std::mem::transmute(proc) };
+        static DWM_FN: OnceLock<Option<FnDwm>> = OnceLock::new();
+        let Some(func) = *DWM_FN.get_or_init(|| {
+            let dll = to_wide("dwmapi.dll");
+            let hmod =
+                unsafe { LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            if hmod.is_null() {
+                return None;
+            }
+            let proc = unsafe { GetProcAddress(hmod, b"DwmSetWindowAttribute\0".as_ptr()) };
+            if proc.is_null() {
+                return None;
+            }
+            Some(unsafe { std::mem::transmute::<*const c_void, FnDwm>(proc) })
+        }) else {
+            return;
+        };
         let val: i32 = if dark { 1 } else { 0 };
         unsafe {
             let _ = func(hwnd, 20, (&val as *const i32).cast::<c_void>(), 4);
@@ -818,17 +847,23 @@ mod win32_gui {
     }
 
     fn apply_control_scrollbar_theme(ctrl: Hwnd, dark: bool) {
-        let dll = to_wide("uxtheme.dll");
-        let hmod = unsafe { LoadLibraryW(dll.as_ptr()) };
-        if hmod.is_null() {
-            return;
-        }
-        let proc = unsafe { GetProcAddress(hmod, b"SetWindowTheme\0".as_ptr()) };
-        if proc.is_null() {
-            return;
-        }
         type FnTheme = unsafe extern "system" fn(Hwnd, *const u16, *const u16) -> i32;
-        let func: FnTheme = unsafe { std::mem::transmute(proc) };
+        static THEME_FN: OnceLock<Option<FnTheme>> = OnceLock::new();
+        let Some(func) = *THEME_FN.get_or_init(|| {
+            let dll = to_wide("uxtheme.dll");
+            let hmod =
+                unsafe { LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            if hmod.is_null() {
+                return None;
+            }
+            let proc = unsafe { GetProcAddress(hmod, b"SetWindowTheme\0".as_ptr()) };
+            if proc.is_null() {
+                return None;
+            }
+            Some(unsafe { std::mem::transmute::<*const c_void, FnTheme>(proc) })
+        }) else {
+            return;
+        };
         let subapp = if dark {
             to_wide("DarkMode_Explorer")
         } else {
@@ -940,7 +975,9 @@ mod win32_gui {
         hwnd_chk_exec: Hwnd,
         hwnd_chk_input: Hwnd,
         hwnd_chk_clip: Hwnd,
+        hwnd_chk_audio: Hwnd,
         hwnd_close_tab: Hwnd,
+        hwnd_setup_dlg: Hwnd,
         tab_buttons: Vec<Hwnd>,
         hwnd_find_box: Hwnd,
         hwnd_repl_box: Hwnd,
@@ -964,6 +1001,7 @@ mod win32_gui {
         child_proc: Arc<Mutex<Option<isize>>>,
         child_job: Arc<Mutex<Option<isize>>>,
         child_stdin: Arc<Mutex<Option<isize>>>,
+        out_queue: Arc<Mutex<VecDeque<String>>>,
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -1030,7 +1068,7 @@ mod win32_gui {
             allow_exec: is_checked(state.hwnd_chk_exec),
             allow_input: is_checked(state.hwnd_chk_input),
             allow_clipboard: is_checked(state.hwnd_chk_clip),
-            allow_audio: false,
+            allow_audio: is_checked(state.hwnd_chk_audio),
         }
     }
 
@@ -1501,7 +1539,7 @@ mod win32_gui {
                 null(),
                 null(),
                 1,
-                CREATE_NO_WINDOW,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED,
                 null_mut(),
                 cwd_ptr,
                 &si,
@@ -1524,11 +1562,11 @@ mod win32_gui {
             return;
         }
 
-        unsafe { CloseHandle(pi.h_thread) };
         let h_job = unsafe { CreateJobObjectW(null(), null()) };
         if h_job.is_null() {
             unsafe {
                 TerminateProcess(pi.h_process, 1);
+                CloseHandle(pi.h_thread);
                 CloseHandle(pi.h_process);
                 CloseHandle(h_read);
                 CloseHandle(h_in_write);
@@ -1556,6 +1594,7 @@ mod win32_gui {
             unsafe {
                 TerminateProcess(pi.h_process, 1);
                 CloseHandle(h_job);
+                CloseHandle(pi.h_thread);
                 CloseHandle(pi.h_process);
                 CloseHandle(h_read);
                 CloseHandle(h_in_write);
@@ -1569,8 +1608,41 @@ mod win32_gui {
             );
             return;
         }
+        let mut h_proc_wait: Handle = null_mut();
+        let dup_ok = unsafe {
+            let cur = GetCurrentProcess();
+            DuplicateHandle(
+                cur,
+                pi.h_process,
+                cur,
+                &mut h_proc_wait,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if dup_ok == 0 || h_proc_wait.is_null() {
+            unsafe {
+                TerminateJobObject(h_job, 1);
+                CloseHandle(h_job);
+                CloseHandle(pi.h_thread);
+                CloseHandle(pi.h_process);
+                CloseHandle(h_read);
+                CloseHandle(h_in_write);
+            }
+            if let Some(p) = cleanup_tmp {
+                let _ = fs::remove_file(p);
+            }
+            append_out(state.hwnd_out, "Failed to duplicate child process handle.\n");
+            return;
+        }
+        unsafe {
+            ResumeThread(pi.h_thread);
+            CloseHandle(pi.h_thread);
+        }
 
         let h_proc_raw = pi.h_process as isize;
+        let h_proc_wait_raw = h_proc_wait as isize;
         let h_job_raw = h_job as isize;
         let h_in_raw = h_in_write as isize;
         *state.child_job.lock().unwrap() = Some(h_job_raw);
@@ -1582,11 +1654,22 @@ mod win32_gui {
         let child_arc = Arc::clone(&state.child_proc);
         let job_arc = Arc::clone(&state.child_job);
         let stdin_arc = Arc::clone(&state.child_stdin);
+        let out_queue = Arc::clone(&state.out_queue);
 
         std::thread::spawn(move || {
             let h_read = h_read_raw as Handle;
             let hwnd = hwnd_raw as Hwnd;
             let mut buf = [0u8; 4096];
+            let mut pending: Vec<u8> = Vec::new();
+            let push_chunk = |text: String| {
+                if text.is_empty() {
+                    return;
+                }
+                if let Ok(mut q) = out_queue.lock() {
+                    q.push_back(text);
+                }
+                unsafe { PostMessageW(hwnd, WM_APP_OUT, 0, 0) };
+            };
             loop {
                 let mut read_bytes: u32 = 0;
                 let res = unsafe {
@@ -1601,23 +1684,53 @@ mod win32_gui {
                 if res == 0 || read_bytes == 0 {
                     break;
                 }
-                let text = String::from_utf8_lossy(&buf[..read_bytes as usize]).into_owned();
-                let boxed = Box::into_raw(Box::new(text)) as Lparam;
-                unsafe { PostMessageW(hwnd, WM_APP_OUT, 0, boxed) };
+                pending.extend_from_slice(&buf[..read_bytes as usize]);
+                loop {
+                    match std::str::from_utf8(&pending) {
+                        Ok(s) => {
+                            if !s.is_empty() {
+                                push_chunk(s.to_string());
+                            }
+                            pending.clear();
+                            break;
+                        }
+                        Err(e) => {
+                            let valid = e.valid_up_to();
+                            if valid > 0 {
+                                if let Ok(s) = std::str::from_utf8(&pending[..valid]) {
+                                    push_chunk(s.to_string());
+                                }
+                            }
+                            if let Some(err_len) = e.error_len() {
+                                push_chunk("\u{FFFD}".to_string());
+                                pending.drain(..valid + err_len);
+                            } else {
+                                if valid > 0 {
+                                    pending.drain(..valid);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                push_chunk(String::from_utf8_lossy(&pending).into_owned());
             }
             unsafe { CloseHandle(h_read) };
 
-            let h_proc = h_proc_raw as Handle;
+            let h_wait = h_proc_wait_raw as Handle;
             let mut exit_code: u32 = 0;
             unsafe {
-                WaitForSingleObject(h_proc, 1000);
-                GetExitCodeProcess(h_proc, &mut exit_code);
+                WaitForSingleObject(h_wait, 1000);
+                GetExitCodeProcess(h_wait, &mut exit_code);
+                CloseHandle(h_wait);
             }
             {
                 let mut guard = child_arc.lock().unwrap();
                 if *guard == Some(h_proc_raw) {
                     guard.take();
-                    unsafe { CloseHandle(h_proc) };
+                    unsafe { CloseHandle(h_proc_raw as Handle) };
                 }
             }
             {
@@ -2026,10 +2139,10 @@ mod win32_gui {
         let in_h = 28;
 
         // Expand flags input dynamically with window width
-        let flags_x = 486;
+        let flags_x = 544;
         let flags_w = (w - flags_x - 10).max(120);
         unsafe {
-            MoveWindow(state.hwnd_lbl_flags, 444, 40, 40, 20, 1);
+            MoveWindow(state.hwnd_lbl_flags, 502, 40, 40, 20, 1);
             MoveWindow(state.hwnd_flags, flags_x, 38, flags_w, 22, 1);
         }
 
@@ -2387,38 +2500,51 @@ mod win32_gui {
         wparam: Wparam,
         lparam: Lparam,
     ) -> Lresult {
-        let main_hwnd = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as Hwnd;
-        if !main_hwnd.is_null() {
-            let state_ptr = unsafe { GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) } as *mut GuiState;
-            if !state_ptr.is_null() {
-                let state = unsafe { &*state_ptr };
-                if msg == WM_LBUTTONDBLCLK {
-                    let res =
-                        unsafe { CallWindowProcW(state.out_prev_proc, hwnd, msg, wparam, lparam) };
-                    let mut sel_s: u32 = 0;
-                    let mut sel_e: u32 = 0;
-                    unsafe {
-                        SendMessageW(
-                            hwnd,
-                            EM_GETSEL,
-                            (&mut sel_s as *mut u32) as usize,
-                            (&mut sel_e as *mut u32) as isize,
-                        );
-                    }
-                    let line_idx = unsafe { SendMessageW(hwnd, EM_LINEFROMCHAR, sel_s as usize, 0) }
-                        .max(0) as usize;
-                    let text = get_text(hwnd).replace("\r\n", "\n");
-                    if let Some(clicked_line) = text.lines().nth(line_idx) {
-                        if let Some((ln, col)) = parse_error_line_col(clicked_line) {
-                            jump_code_to_line(state, ln, col);
+        catch_unwind(AssertUnwindSafe(|| {
+            let main_hwnd = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as Hwnd;
+            if !main_hwnd.is_null() {
+                let state_ptr =
+                    unsafe { GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) } as *const RefCell<GuiState>;
+                if !state_ptr.is_null() {
+                    let prev_proc = unsafe { &*state_ptr }
+                        .try_borrow()
+                        .ok()
+                        .map(|s| s.out_prev_proc)
+                        .unwrap_or(0);
+                    if prev_proc != 0 {
+                        if msg == WM_LBUTTONDBLCLK {
+                            let res =
+                                unsafe { CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam) };
+                            let mut sel_s: u32 = 0;
+                            let mut sel_e: u32 = 0;
+                            unsafe {
+                                SendMessageW(
+                                    hwnd,
+                                    EM_GETSEL,
+                                    (&mut sel_s as *mut u32) as usize,
+                                    (&mut sel_e as *mut u32) as isize,
+                                );
+                            }
+                            let line_idx =
+                                unsafe { SendMessageW(hwnd, EM_LINEFROMCHAR, sel_s as usize, 0) }
+                                    .max(0) as usize;
+                            let text = get_text(hwnd).replace("\r\n", "\n");
+                            if let Some(clicked_line) = text.lines().nth(line_idx) {
+                                if let Some((ln, col)) = parse_error_line_col(clicked_line) {
+                                    if let Ok(state) = unsafe { &*state_ptr }.try_borrow() {
+                                        jump_code_to_line(&state, ln, col);
+                                    }
+                                }
+                            }
+                            return res;
                         }
+                        return unsafe { CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam) };
                     }
-                    return res;
                 }
-                return unsafe { CallWindowProcW(state.out_prev_proc, hwnd, msg, wparam, lparam) };
             }
-        }
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }))
+        .unwrap_or(0)
     }
 
     struct SetupDialogState {
@@ -2456,189 +2582,197 @@ mod win32_gui {
         wparam: Wparam,
         lparam: Lparam,
     ) -> Lresult {
-        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SetupDialogState;
-        match msg {
-            WM_ERASEBKGND => {
-                if !ptr.is_null() {
-                    let dlg = unsafe { &*ptr };
-                    if dlg.dark_mode {
-                        let mut rc = [0i32; 4];
+        catch_unwind(AssertUnwindSafe(|| {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SetupDialogState;
+            match msg {
+                WM_ERASEBKGND => {
+                    if !ptr.is_null() {
+                        let dlg = unsafe { &*ptr };
+                        if dlg.dark_mode {
+                            let mut rc = [0i32; 4];
+                            unsafe {
+                                GetClientRect(hwnd, &mut rc);
+                                FillRect(wparam as *mut c_void, &rc, dlg.win_bg);
+                            }
+                            return 1;
+                        }
+                    }
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+                WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+                    if !ptr.is_null() {
+                        let dlg = unsafe { &*ptr };
+                        if dlg.dark_mode {
+                            let hdc = wparam as *mut c_void;
+                            unsafe {
+                                SetTextColor(hdc, CLR_DARK_TEXT);
+                                SetBkColor(hdc, CLR_DARK_EDITOR_BG);
+                            }
+                            return dlg.editor_bg as Lresult;
+                        }
+                    }
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+                WM_DRAWITEM => {
+                    if !ptr.is_null() {
+                        let dlg = unsafe { &*ptr };
+                        let dis = unsafe { &*(lparam as *const DrawItemStruct) };
+                        let selected = (dis.item_state & ODS_SELECTED) != 0;
+                        let bg = if dlg.dark_mode {
+                            if selected {
+                                dlg.accent_blue
+                            } else {
+                                dlg.btn_bg
+                            }
+                        } else {
+                            dlg.btn_bg
+                        };
+                        let mut rc = dis.rc_item;
                         unsafe {
-                            GetClientRect(hwnd, &mut rc);
-                            FillRect(wparam as *mut c_void, &rc, dlg.win_bg);
+                            FillRect(dis.hdc, &rc, bg);
+                            FrameRect(dis.hdc, &rc, dlg.border);
+                            SetBkMode(dis.hdc, TRANSPARENT);
+                            SetTextColor(
+                                dis.hdc,
+                                if dlg.dark_mode {
+                                    CLR_DARK_TEXT
+                                } else {
+                                    CLR_LIGHT_TEXT
+                                },
+                            );
+                            SelectObject(dis.hdc, dlg.ui_font);
+                            let txt = get_text(dis.hwnd_item);
+                            let wtxt = to_wide(&txt);
+                            DrawTextW(
+                                dis.hdc,
+                                wtxt.as_ptr(),
+                                -1,
+                                &mut rc,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                            );
                         }
                         return 1;
                     }
+                    0
                 }
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
-            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
-                if !ptr.is_null() {
-                    let dlg = unsafe { &*ptr };
-                    if dlg.dark_mode {
-                        let hdc = wparam as *mut c_void;
-                        unsafe {
-                            SetTextColor(hdc, CLR_DARK_TEXT);
-                            SetBkColor(hdc, CLR_DARK_EDITOR_BG);
-                        }
-                        return dlg.editor_bg as Lresult;
-                    }
-                }
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
-            WM_DRAWITEM => {
-                if !ptr.is_null() {
-                    let dlg = unsafe { &*ptr };
-                    let dis = unsafe { &*(lparam as *const DrawItemStruct) };
-                    let selected = (dis.item_state & ODS_SELECTED) != 0;
-                    let bg = if dlg.dark_mode {
-                        if selected {
-                            dlg.accent_blue
-                        } else {
-                            dlg.btn_bg
-                        }
-                    } else {
-                        dlg.btn_bg
-                    };
-                    let mut rc = dis.rc_item;
-                    unsafe {
-                        FillRect(dis.hdc, &rc, bg);
-                        FrameRect(dis.hdc, &rc, dlg.border);
-                        SetBkMode(dis.hdc, TRANSPARENT);
-                        SetTextColor(
-                            dis.hdc,
-                            if dlg.dark_mode {
-                                CLR_DARK_TEXT
-                            } else {
-                                CLR_LIGHT_TEXT
-                            },
-                        );
-                        SelectObject(dis.hdc, dlg.ui_font);
-                        let txt = get_text(dis.hwnd_item);
-                        let wtxt = to_wide(&txt);
-                        DrawTextW(
-                            dis.hdc,
-                            wtxt.as_ptr(),
-                            -1,
-                            &mut rc,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                        );
-                    }
-                    return 1;
-                }
-                0
-            }
-            WM_COMMAND => {
-                if !ptr.is_null() {
-                    let dlg = unsafe { &*ptr };
+                WM_COMMAND => {
                     let id = wparam & 0xFFFF;
-                    match id {
-                        ID_SETUP_ADD_PATH => {
-                            match crate::setup::win32_setup::install_path(&dlg.exe_path) {
-                                Ok(added) => append_out(
-                                    dlg.hwnd_studio_out,
-                                    if added {
-                                        "[Setup] Added Askane directory to User PATH.\n"
-                                    } else {
-                                        "[Setup] Directory already in User PATH.\n"
-                                    },
-                                ),
-                                Err(e) => append_out(
-                                    dlg.hwnd_studio_out,
-                                    &format!("[Setup Error] {}\n", e),
-                                ),
-                            }
-                            refresh_setup_dialog_label(dlg);
-                        }
-                        ID_SETUP_REM_PATH => {
-                            match crate::setup::win32_setup::remove_path(&dlg.exe_path) {
-                                Ok(rem) => append_out(
-                                    dlg.hwnd_studio_out,
-                                    if rem {
-                                        "[Setup] Removed Askane directory from User PATH.\n"
-                                    } else {
-                                        "[Setup] Askane directory was not in User PATH.\n"
-                                    },
-                                ),
-                                Err(e) => append_out(
-                                    dlg.hwnd_studio_out,
-                                    &format!("[Setup Error] {}\n", e),
-                                ),
-                            }
-                            refresh_setup_dialog_label(dlg);
-                        }
-                        ID_SETUP_ASSOC_RUN => {
-                            match crate::setup::win32_setup::install_assoc_with_default(
-                                &dlg.exe_path,
-                                false,
-                            ) {
-                                Ok(()) => append_out(
-                                    dlg.hwnd_studio_out,
-                                    "[Setup] Registered .ask files (default: Run with Askane).\n",
-                                ),
-                                Err(e) => append_out(
-                                    dlg.hwnd_studio_out,
-                                    &format!("[Setup Error] {}\n", e),
-                                ),
-                            }
-                            refresh_setup_dialog_label(dlg);
-                        }
-                        ID_SETUP_ASSOC_STUDIO => {
-                            match crate::setup::win32_setup::install_assoc_with_default(
-                                &dlg.exe_path,
-                                true,
-                            ) {
-                                Ok(()) => append_out(
-                                    dlg.hwnd_studio_out,
-                                    "[Setup] Registered .ask files (default: Edit in Askane Studio).\n",
-                                ),
-                                Err(e) => append_out(
-                                    dlg.hwnd_studio_out,
-                                    &format!("[Setup Error] {}\n", e),
-                                ),
-                            }
-                            refresh_setup_dialog_label(dlg);
-                        }
-                        ID_SETUP_UNINSTALL => {
-                            match crate::setup::win32_setup::uninstall_all(&dlg.exe_path) {
-                                Ok((p, a)) => append_out(
-                                    dlg.hwnd_studio_out,
-                                    &format!(
-                                        "[Setup] Removed PATH: {}, Removed .ask assoc: {}\n",
-                                        p, a
-                                    ),
-                                ),
-                                Err(e) => append_out(
-                                    dlg.hwnd_studio_out,
-                                    &format!("[Setup Error] {}\n", e),
-                                ),
-                            }
-                            refresh_setup_dialog_label(dlg);
-                        }
-                        ID_SETUP_CLOSE => {
-                            unsafe { DestroyWindow(hwnd) };
-                        }
-                        _ => {}
+                    if id == ID_SETUP_CLOSE {
+                        unsafe { DestroyWindow(hwnd) };
+                        return 0;
                     }
+                    if !ptr.is_null() {
+                        let dlg = unsafe { &*ptr };
+                        match id {
+                            ID_SETUP_ADD_PATH => {
+                                match crate::setup::win32_setup::install_path(&dlg.exe_path) {
+                                    Ok(added) => append_out(
+                                        dlg.hwnd_studio_out,
+                                        if added {
+                                            "[Setup] Added Askane directory to User PATH.\n"
+                                        } else {
+                                            "[Setup] Directory already in User PATH.\n"
+                                        },
+                                    ),
+                                    Err(e) => append_out(
+                                        dlg.hwnd_studio_out,
+                                        &format!("[Setup Error] {}\n", e),
+                                    ),
+                                }
+                                refresh_setup_dialog_label(dlg);
+                            }
+                            ID_SETUP_REM_PATH => {
+                                match crate::setup::win32_setup::remove_path(&dlg.exe_path) {
+                                    Ok(rem) => append_out(
+                                        dlg.hwnd_studio_out,
+                                        if rem {
+                                            "[Setup] Removed Askane directory from User PATH.\n"
+                                        } else {
+                                            "[Setup] Askane directory was not in User PATH.\n"
+                                        },
+                                    ),
+                                    Err(e) => append_out(
+                                        dlg.hwnd_studio_out,
+                                        &format!("[Setup Error] {}\n", e),
+                                    ),
+                                }
+                                refresh_setup_dialog_label(dlg);
+                            }
+                            ID_SETUP_ASSOC_RUN => {
+                                match crate::setup::win32_setup::install_assoc_with_default(
+                                    &dlg.exe_path,
+                                    false,
+                                ) {
+                                    Ok(()) => append_out(
+                                        dlg.hwnd_studio_out,
+                                        "[Setup] Registered .ask files (default: Run with Askane).\n",
+                                    ),
+                                    Err(e) => append_out(
+                                        dlg.hwnd_studio_out,
+                                        &format!("[Setup Error] {}\n", e),
+                                    ),
+                                }
+                                refresh_setup_dialog_label(dlg);
+                            }
+                            ID_SETUP_ASSOC_STUDIO => {
+                                match crate::setup::win32_setup::install_assoc_with_default(
+                                    &dlg.exe_path,
+                                    true,
+                                ) {
+                                    Ok(()) => append_out(
+                                        dlg.hwnd_studio_out,
+                                        "[Setup] Registered .ask files (default: Edit in Askane Studio).\n",
+                                    ),
+                                    Err(e) => append_out(
+                                        dlg.hwnd_studio_out,
+                                        &format!("[Setup Error] {}\n", e),
+                                    ),
+                                }
+                                refresh_setup_dialog_label(dlg);
+                            }
+                            ID_SETUP_UNINSTALL => {
+                                match crate::setup::win32_setup::uninstall_all(&dlg.exe_path) {
+                                    Ok((p, a)) => append_out(
+                                        dlg.hwnd_studio_out,
+                                        &format!(
+                                            "[Setup] Removed PATH: {}, Removed .ask assoc: {}\n",
+                                            p, a
+                                        ),
+                                    ),
+                                    Err(e) => append_out(
+                                        dlg.hwnd_studio_out,
+                                        &format!("[Setup Error] {}\n", e),
+                                    ),
+                                }
+                                refresh_setup_dialog_label(dlg);
+                            }
+                            _ => {}
+                        }
+                    }
+                    0
                 }
-                0
-            }
-            WM_CLOSE => {
-                unsafe { DestroyWindow(hwnd) };
-                0
-            }
-            WM_DESTROY => {
-                if !ptr.is_null() {
-                    let _ = unsafe { Box::from_raw(ptr) };
-                    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+                WM_CLOSE => {
+                    unsafe { DestroyWindow(hwnd) };
+                    0
                 }
-                0
+                WM_DESTROY => {
+                    if !ptr.is_null() {
+                        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+                        let _ = unsafe { Box::from_raw(ptr) };
+                    }
+                    0
+                }
+                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
             }
-            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-        }
+        }))
+        .unwrap_or(0)
     }
 
-    fn open_setup_dialog(parent: Hwnd, state: &GuiState) {
+    fn open_setup_dialog(parent: Hwnd, state: &mut GuiState) {
+        if !state.hwnd_setup_dlg.is_null() {
+            unsafe { DestroyWindow(state.hwnd_setup_dlg) };
+            state.hwnd_setup_dlg = null_mut();
+        }
         let exe_path = match crate::setup::win32_setup::current_exe_clean() {
             Ok(p) => p,
             Err(e) => {
@@ -2774,6 +2908,7 @@ mod win32_gui {
             ui_font: state.ui_font,
         });
         refresh_setup_dialog_label(&dlg_state);
+        state.hwnd_setup_dlg = dlg_hwnd;
         unsafe {
             SetWindowLongPtrW(dlg_hwnd, GWLP_USERDATA, Box::into_raw(dlg_state) as isize);
             RedrawWindow(
@@ -2792,384 +2927,444 @@ mod win32_gui {
         wparam: Wparam,
         lparam: Lparam,
     ) -> Lresult {
-        let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut GuiState;
-        match msg {
-            WM_CREATE => 0,
-            WM_ERASEBKGND => {
-                if !state_ptr.is_null() {
-                    let state = unsafe { &*state_ptr };
-                    let mut rc = [0i32; 4];
-                    unsafe {
-                        GetClientRect(hwnd, &mut rc);
-                        let br = if state.dark_mode {
-                            state.brushes.win_bg
-                        } else {
-                            state.brushes.light_win_bg
-                        };
-                        FillRect(wparam as *mut c_void, &rc, br);
-                    }
-                    return 1;
-                }
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
-            WM_PAINT => {
-                if !state_ptr.is_null() {
-                    let state = unsafe { &*state_ptr };
-                    let mut ps = PaintStruct {
-                        hdc: null_mut(),
-                        f_erase: 0,
-                        rc_paint: [0; 4],
-                        f_restore: 0,
-                        f_inc_update: 0,
-                        rgb_reserved: [0; 32],
-                    };
-                    let hdc = unsafe { gui_begin_paint(hwnd, &mut ps) };
-                    let border = if state.dark_mode {
-                        state.brushes.border
-                    } else {
-                        state.brushes.light_border
-                    };
-                    frame_child_box(hwnd, hdc, state.hwnd_flags, border);
-                    frame_child_box(hwnd, hdc, state.hwnd_tree, border);
-                    frame_child_box(hwnd, hdc, state.hwnd_gutter, border);
-                    frame_child_box(hwnd, hdc, state.hwnd_code, border);
-                    frame_child_box(hwnd, hdc, state.hwnd_out, border);
-                    frame_child_box(hwnd, hdc, state.hwnd_in, border);
-                    if state.find_visible {
-                        frame_child_box(hwnd, hdc, state.hwnd_find_box, border);
-                        frame_child_box(hwnd, hdc, state.hwnd_repl_box, border);
-                    }
-                    unsafe { gui_end_paint(hwnd, &ps) };
-                    return 0;
-                }
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
-            WM_DRAWITEM => {
-                if !state_ptr.is_null() {
-                    let state = unsafe { &*state_ptr };
-                    let dis = unsafe { &*(lparam as *const DrawItemStruct) };
-                    draw_owner_button(state, dis);
-                    return 1;
-                }
-                0
-            }
-            WM_SIZE => {
-                if !state_ptr.is_null() {
-                    let state = unsafe { &mut *state_ptr };
-                    let w = (lparam & 0xFFFF) as i32;
-                    let h = ((lparam >> 16) & 0xFFFF) as i32;
-                    layout_controls(state, w, h);
-                    update_gutter(state, false);
-                    unsafe { InvalidateRect(hwnd, null(), 1) };
-                }
-                0
-            }
-            WM_TIMER => {
-                if !state_ptr.is_null() && wparam == ID_TIMER_SYNC {
-                    let state = unsafe { &mut *state_ptr };
-                    update_gutter(state, false);
-                }
-                0
-            }
-            WM_COMMAND => {
-                if !state_ptr.is_null() {
-                    let state = unsafe { &mut *state_ptr };
-                    let id = wparam & 0xFFFF;
-                    let notif = (wparam >> 16) & 0xFFFF;
-
-                    if id == ID_EDIT_CODE && (notif == EN_CHANGE || notif == EN_VSCROLL) {
-                        if notif == EN_CHANGE && !state.ignore_change {
-                            let was_dirty = state.tabs[state.active_tab].dirty;
-                            state.tabs[state.active_tab].dirty = true;
-                            if !was_dirty {
-                                refresh_tabs_ui(state);
+        catch_unwind(AssertUnwindSafe(|| {
+            let state_ptr =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut RefCell<GuiState>;
+            match msg {
+                WM_CREATE => 0,
+                WM_ERASEBKGND => {
+                    if !state_ptr.is_null() {
+                        if let Ok(state) = unsafe { &*state_ptr }.try_borrow() {
+                            let mut rc = [0i32; 4];
+                            unsafe {
+                                GetClientRect(hwnd, &mut rc);
+                                let br = if state.dark_mode {
+                                    state.brushes.win_bg
+                                } else {
+                                    state.brushes.light_win_bg
+                                };
+                                FillRect(wparam as *mut c_void, &rc, br);
                             }
+                            return 1;
                         }
-                        update_gutter(state, false);
-                        update_status_and_title(state);
-                        return 0;
                     }
-                    if id == ID_EDIT_FLAGS && notif == EN_CHANGE {
-                        update_status_and_title(state);
-                        return 0;
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+                WM_PAINT => {
+                    if !state_ptr.is_null() {
+                        if let Ok(state) = unsafe { &*state_ptr }.try_borrow() {
+                            let mut ps = PaintStruct {
+                                hdc: null_mut(),
+                                f_erase: 0,
+                                rc_paint: [0; 4],
+                                f_restore: 0,
+                                f_inc_update: 0,
+                                rgb_reserved: [0; 32],
+                            };
+                            let hdc = unsafe { gui_begin_paint(hwnd, &mut ps) };
+                            let border = if state.dark_mode {
+                                state.brushes.border
+                            } else {
+                                state.brushes.light_border
+                            };
+                            frame_child_box(hwnd, hdc, state.hwnd_flags, border);
+                            frame_child_box(hwnd, hdc, state.hwnd_tree, border);
+                            frame_child_box(hwnd, hdc, state.hwnd_gutter, border);
+                            frame_child_box(hwnd, hdc, state.hwnd_code, border);
+                            frame_child_box(hwnd, hdc, state.hwnd_out, border);
+                            frame_child_box(hwnd, hdc, state.hwnd_in, border);
+                            if state.find_visible {
+                                frame_child_box(hwnd, hdc, state.hwnd_find_box, border);
+                                frame_child_box(hwnd, hdc, state.hwnd_repl_box, border);
+                            }
+                            unsafe { gui_end_paint(hwnd, &ps) };
+                            return 0;
+                        }
                     }
-                    if id == ID_LIST_TREE && (notif == LBN_DBLCLK || notif == LBN_SELCHANGE) {
-                        let sel = unsafe { SendMessageW(state.hwnd_tree, LB_GETCURSEL, 0, 0) };
-                        if sel >= 0 {
-                            if let Some(item) = state.tree_items.get(sel as usize).cloned() {
-                                if !item.is_dir {
-                                    open_path_in_tab(state, item.path);
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+                WM_DRAWITEM => {
+                    if !state_ptr.is_null() {
+                        if let Ok(state) = unsafe { &*state_ptr }.try_borrow() {
+                            let dis = unsafe { &*(lparam as *const DrawItemStruct) };
+                            draw_owner_button(&state, dis);
+                            return 1;
+                        }
+                    }
+                    0
+                }
+                WM_SIZE => {
+                    if !state_ptr.is_null() {
+                        if let Ok(mut state) = unsafe { &*state_ptr }.try_borrow_mut() {
+                            let w = (lparam & 0xFFFF) as i32;
+                            let h = ((lparam >> 16) & 0xFFFF) as i32;
+                            layout_controls(&state, w, h);
+                            update_gutter(&mut state, false);
+                            unsafe { InvalidateRect(hwnd, null(), 1) };
+                        }
+                    }
+                    0
+                }
+                WM_TIMER => {
+                    if !state_ptr.is_null() && wparam == ID_TIMER_SYNC {
+                        if let Ok(mut state) = unsafe { &*state_ptr }.try_borrow_mut() {
+                            update_gutter(&mut state, false);
+                        }
+                    }
+                    0
+                }
+                WM_COMMAND => {
+                    if !state_ptr.is_null() {
+                        let id = wparam & 0xFFFF;
+                        let notif = (wparam >> 16) & 0xFFFF;
+                        if id == ID_BTN_OPEN {
+                            if let Some(p) = open_file_dialog(hwnd) {
+                                if let Ok(mut state) = unsafe { &*state_ptr }.try_borrow_mut() {
+                                    open_path_in_tab(&mut state, p);
                                 }
                             }
+                            return 0;
                         }
-                        return 0;
-                    }
-                    if id >= ID_TAB_BASE && id < ID_TAB_BASE + MAX_TABS {
-                        switch_to_tab(state, id - ID_TAB_BASE);
-                        return 0;
-                    }
-
-                    match id {
-                        ID_BTN_NEW => create_new_tab(state),
-                        ID_BTN_OPEN => {
-                            if let Some(p) = open_file_dialog(hwnd) {
-                                open_path_in_tab(state, p);
-                            }
-                        }
-                        ID_BTN_FOLDER => {
+                        if id == ID_BTN_FOLDER {
                             if let Some(dir) = browse_folder_dialog(hwnd) {
-                                state.project_root = Some(dir);
-                                populate_project_tree(state);
-                                update_status_and_title(state);
+                                if let Ok(mut state) = unsafe { &*state_ptr }.try_borrow_mut() {
+                                    state.project_root = Some(dir);
+                                    populate_project_tree(&mut state);
+                                    update_status_and_title(&state);
+                                }
                             }
+                            return 0;
                         }
-                        ID_BTN_EXAMPLES => {
-                            if let Some(ex) = locate_examples_dir() {
-                                state.project_root = Some(ex);
-                                populate_project_tree(state);
+                        if let Ok(mut state) = unsafe { &*state_ptr }.try_borrow_mut() {
+                            let state = &mut *state;
+                            if id == ID_EDIT_CODE && (notif == EN_CHANGE || notif == EN_VSCROLL) {
+                                if notif == EN_CHANGE && !state.ignore_change {
+                                    let was_dirty = state.tabs[state.active_tab].dirty;
+                                    state.tabs[state.active_tab].dirty = true;
+                                    if !was_dirty {
+                                        refresh_tabs_ui(state);
+                                    }
+                                }
+                                update_gutter(state, false);
                                 update_status_and_title(state);
-                            } else {
-                                append_out(state.hwnd_out, "[Could not locate examples/ folder]\n");
+                                return 0;
                             }
-                        }
-                        ID_BTN_REFRESH_TREE => populate_project_tree(state),
-                        ID_BTN_SAVE => {
-                            let idx = state.active_tab;
-                            save_tab_at(hwnd, state, idx);
-                        }
-                        ID_BTN_CLOSE_TAB => close_active_tab(hwnd, state),
-                        ID_BTN_RUN => run_script(hwnd, state),
-                        ID_BTN_TEST => run_project_tests(hwnd, state),
-                        ID_BTN_STOP => {
-                            stop_child(state);
-                            append_out(state.hwnd_out, "\n[Stopped by user]\n");
-                        }
-                        ID_BTN_CLEAR => set_text(state.hwnd_out, ""),
-                        ID_BTN_SETUP => open_setup_dialog(hwnd, state),
-                        ID_BTN_FMT => {
-                            let raw = get_text(state.hwnd_code).replace("\r\n", "\n");
-                            let formatted = crate::format_askane_source(&raw);
-                            if formatted != raw {
-                                state.ignore_change = true;
-                                set_text(state.hwnd_code, &formatted);
-                                state.ignore_change = false;
-                                state.tabs[state.active_tab].content = formatted;
-                                state.tabs[state.active_tab].dirty = true;
-                                update_gutter(state, true);
-                                refresh_tabs_ui(state);
+                            if id == ID_EDIT_FLAGS && notif == EN_CHANGE {
                                 update_status_and_title(state);
+                                return 0;
                             }
-                            append_out(state.hwnd_out, "Formatted current buffer.\n");
-                        }
-                        ID_BTN_CHECK => {
-                            let code = get_text(state.hwnd_code).replace("\r\n", "\n");
-                            match crate::compile_source(&code) {
-                                Ok(_) => set_text(
-                                    state.hwnd_out,
-                                    "Check OK: no syntax/compile errors.\n",
-                                ),
-                                Err(e) => {
-                                    set_text(
-                                        state.hwnd_out,
-                                        &format!(
-                                            "Check failed (double-click error line to jump):\n{}\n",
-                                            crate::format_error_with_source(&code, &e)
+                            if id == ID_LIST_TREE && (notif == LBN_DBLCLK || notif == LBN_SELCHANGE)
+                            {
+                                let sel =
+                                    unsafe { SendMessageW(state.hwnd_tree, LB_GETCURSEL, 0, 0) };
+                                if sel >= 0 {
+                                    if let Some(item) = state.tree_items.get(sel as usize).cloned()
+                                    {
+                                        if !item.is_dir {
+                                            open_path_in_tab(state, item.path);
+                                        }
+                                    }
+                                }
+                                return 0;
+                            }
+                            if id >= ID_TAB_BASE && id < ID_TAB_BASE + MAX_TABS {
+                                switch_to_tab(state, id - ID_TAB_BASE);
+                                return 0;
+                            }
+
+                            match id {
+                                ID_BTN_NEW => create_new_tab(state),
+                                ID_BTN_EXAMPLES => {
+                                    if let Some(ex) = locate_examples_dir() {
+                                        state.project_root = Some(ex);
+                                        populate_project_tree(state);
+                                        update_status_and_title(state);
+                                    } else {
+                                        append_out(
+                                            state.hwnd_out,
+                                            "[Could not locate examples/ folder]\n",
+                                        );
+                                    }
+                                }
+                                ID_BTN_REFRESH_TREE => populate_project_tree(state),
+                                ID_BTN_SAVE => {
+                                    let idx = state.active_tab;
+                                    save_tab_at(hwnd, state, idx);
+                                }
+                                ID_BTN_CLOSE_TAB => close_active_tab(hwnd, state),
+                                ID_BTN_RUN => run_script(hwnd, state),
+                                ID_BTN_TEST => run_project_tests(hwnd, state),
+                                ID_BTN_STOP => {
+                                    stop_child(state);
+                                    append_out(state.hwnd_out, "\n[Stopped by user]\n");
+                                }
+                                ID_BTN_CLEAR => set_text(state.hwnd_out, ""),
+                                ID_BTN_SETUP => open_setup_dialog(hwnd, state),
+                                ID_BTN_FMT => {
+                                    let raw = get_text(state.hwnd_code).replace("\r\n", "\n");
+                                    let formatted = crate::format_askane_source(&raw);
+                                    if formatted != raw {
+                                        state.ignore_change = true;
+                                        set_text(state.hwnd_code, &formatted);
+                                        state.ignore_change = false;
+                                        state.tabs[state.active_tab].content = formatted;
+                                        state.tabs[state.active_tab].dirty = true;
+                                        update_gutter(state, true);
+                                        refresh_tabs_ui(state);
+                                        update_status_and_title(state);
+                                    }
+                                    append_out(state.hwnd_out, "Formatted current buffer.\n");
+                                }
+                                ID_BTN_CHECK => {
+                                    let code = get_text(state.hwnd_code).replace("\r\n", "\n");
+                                    match crate::compile_source(&code) {
+                                        Ok(_) => set_text(
+                                            state.hwnd_out,
+                                            "Check OK: no syntax/compile errors.\n",
                                         ),
+                                        Err(e) => {
+                                            set_text(
+                                                state.hwnd_out,
+                                                &format!(
+                                                    "Check failed (double-click error line to jump):\n{}\n",
+                                                    crate::format_error_with_source(&code, &e)
+                                                ),
+                                            );
+                                            if let Some((ln, col)) = parse_error_line_col(&e) {
+                                                jump_code_to_line(state, ln, col);
+                                            }
+                                        }
+                                    }
+                                }
+                                ID_BTN_FIND_TOGGLE => {
+                                    state.find_visible = !state.find_visible;
+                                    relayout_window(state);
+                                    if state.find_visible {
+                                        unsafe { SetFocus(state.hwnd_find_box) };
+                                    }
+                                }
+                                ID_BTN_FIND_CLOSE => {
+                                    state.find_visible = false;
+                                    relayout_window(state);
+                                }
+                                ID_BTN_FIND_NEXT => {
+                                    let needle = get_text(state.hwnd_find_box);
+                                    find_next_in_code(state, &needle);
+                                }
+                                ID_BTN_REPL_ONE => {
+                                    let needle = get_text(state.hwnd_find_box);
+                                    let repl = get_text(state.hwnd_repl_box);
+                                    replace_current_or_next(state, &needle, &repl);
+                                }
+                                ID_BTN_REPL_ALL => {
+                                    let needle = get_text(state.hwnd_find_box);
+                                    let repl = get_text(state.hwnd_repl_box);
+                                    replace_all_in_code(state, &needle, &repl);
+                                }
+                                ID_CHK_UNSAFE | ID_CHK_READ | ID_CHK_WRITE | ID_CHK_NET
+                                | ID_CHK_ENV | ID_CHK_EXEC | ID_CHK_INPUT | ID_CHK_CLIP
+                                | ID_CHK_AUDIO => {
+                                    update_status_and_title(state);
+                                }
+                                ID_BTN_SEND => {
+                                    let line = get_text(state.hwnd_in).replace(['\r', '\n'], "");
+                                    set_text(state.hwnd_in, "");
+                                    let guard = state.child_stdin.lock().unwrap();
+                                    if let Some(raw_in) = *guard {
+                                        append_out(state.hwnd_out, &format!("> {}\n", line));
+                                        let payload = format!("{}\n", line);
+                                        let mut written: u32 = 0;
+                                        unsafe {
+                                            WriteFile(
+                                                raw_in as Handle,
+                                                payload.as_ptr(),
+                                                payload.len() as u32,
+                                                &mut written,
+                                                null_mut(),
+                                            );
+                                        }
+                                    } else {
+                                        append_out(
+                                            state.hwnd_out,
+                                            "[No running process to receive input]\n",
+                                        );
+                                    }
+                                }
+                                ID_CHK_DARK => {
+                                    state.dark_mode = is_checked(state.hwnd_chk_dark);
+                                    apply_theme_to_window(state);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    0
+                }
+                WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
+                    if !state_ptr.is_null() {
+                        if let Ok(state) = unsafe { &*state_ptr }.try_borrow() {
+                            let ctrl = lparam as Hwnd;
+                            let hdc = wparam as *mut c_void;
+                            let dark = state.dark_mode;
+                            if ctrl == state.hwnd_gutter {
+                                unsafe {
+                                    SetTextColor(
+                                        hdc,
+                                        if dark {
+                                            CLR_DARK_MUTED
+                                        } else {
+                                            CLR_LIGHT_MUTED
+                                        },
                                     );
-                                    if let Some((ln, col)) = parse_error_line_col(&e) {
-                                        jump_code_to_line(state, ln, col);
+                                    SetBkColor(
+                                        hdc,
+                                        if dark {
+                                            CLR_DARK_GUTTER_BG
+                                        } else {
+                                            CLR_LIGHT_GUTTER_BG
+                                        },
+                                    );
+                                }
+                                return (if dark {
+                                    state.brushes.gutter_bg
+                                } else {
+                                    state.brushes.light_gutter_bg
+                                }) as Lresult;
+                            }
+                            if ctrl == state.hwnd_code
+                                || ctrl == state.hwnd_out
+                                || ctrl == state.hwnd_in
+                                || ctrl == state.hwnd_tree
+                                || ctrl == state.hwnd_flags
+                                || ctrl == state.hwnd_find_box
+                                || ctrl == state.hwnd_repl_box
+                            {
+                                unsafe {
+                                    SetTextColor(
+                                        hdc,
+                                        if dark { CLR_DARK_TEXT } else { CLR_LIGHT_TEXT },
+                                    );
+                                    SetBkColor(
+                                        hdc,
+                                        if dark {
+                                            CLR_DARK_EDITOR_BG
+                                        } else {
+                                            CLR_LIGHT_EDITOR_BG
+                                        },
+                                    );
+                                }
+                                return (if dark {
+                                    state.brushes.editor_bg
+                                } else {
+                                    state.brushes.light_editor_bg
+                                }) as Lresult;
+                            }
+                            unsafe {
+                                SetTextColor(
+                                    hdc,
+                                    if dark { CLR_DARK_TEXT } else { CLR_LIGHT_TEXT },
+                                );
+                                SetBkColor(
+                                    hdc,
+                                    if dark {
+                                        CLR_DARK_WIN_BG
+                                    } else {
+                                        CLR_LIGHT_WIN_BG
+                                    },
+                                );
+                            }
+                            return (if dark {
+                                state.brushes.win_bg
+                            } else {
+                                state.brushes.light_win_bg
+                            }) as Lresult;
+                        }
+                    }
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+                WM_APP_OUT => {
+                    if !state_ptr.is_null() {
+                        if let Ok(state) = unsafe { &*state_ptr }.try_borrow() {
+                            let mut drained = String::new();
+                            if let Ok(mut q) = state.out_queue.lock() {
+                                while let Some(chunk) = q.pop_front() {
+                                    drained.push_str(&chunk);
+                                }
+                            }
+                            if !drained.is_empty() {
+                                append_out(state.hwnd_out, &drained);
+                            }
+                        }
+                    }
+                    0
+                }
+                WM_APP_DONE => {
+                    if !state_ptr.is_null() {
+                        if let Ok(state) = unsafe { &*state_ptr }.try_borrow() {
+                            append_out(
+                                state.hwnd_out,
+                                &format!("\n[Exited with code {}]\n", wparam),
+                            );
+                        }
+                    }
+                    0
+                }
+                WM_CLOSE => {
+                    if !state_ptr.is_null() {
+                        let dirty_count = if let Ok(mut state) = unsafe { &*state_ptr }.try_borrow_mut() {
+                            sync_active_tab_content(&mut state);
+                            state.tabs.len()
+                        } else {
+                            0
+                        };
+                        for i in 0..dirty_count {
+                            let is_dirty = unsafe { &*state_ptr }
+                                .try_borrow()
+                                .ok()
+                                .and_then(|s| s.tabs.get(i).map(|t| t.dirty))
+                                .unwrap_or(false);
+                            if is_dirty {
+                                if let Ok(mut state) = unsafe { &*state_ptr }.try_borrow_mut() {
+                                    if !confirm_tab_close(hwnd, &mut state, i) {
+                                        return 0;
                                     }
                                 }
                             }
                         }
-                        ID_BTN_FIND_TOGGLE => {
-                            state.find_visible = !state.find_visible;
-                            relayout_window(state);
-                            if state.find_visible {
-                                unsafe { SetFocus(state.hwnd_find_box) };
+                    }
+                    unsafe { DestroyWindow(hwnd) };
+                    0
+                }
+                WM_DESTROY => {
+                    unsafe { KillTimer(hwnd, ID_TIMER_SYNC) };
+                    if !state_ptr.is_null() {
+                        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+                        let state_cell = unsafe { Box::from_raw(state_ptr) };
+                        let state = state_cell.into_inner();
+                        stop_child(&state);
+                        unsafe {
+                            if !state.hwnd_setup_dlg.is_null() {
+                                DestroyWindow(state.hwnd_setup_dlg);
                             }
-                        }
-                        ID_BTN_FIND_CLOSE => {
-                            state.find_visible = false;
-                            relayout_window(state);
-                        }
-                        ID_BTN_FIND_NEXT => {
-                            let needle = get_text(state.hwnd_find_box);
-                            find_next_in_code(state, &needle);
-                        }
-                        ID_BTN_REPL_ONE => {
-                            let needle = get_text(state.hwnd_find_box);
-                            let repl = get_text(state.hwnd_repl_box);
-                            replace_current_or_next(state, &needle, &repl);
-                        }
-                        ID_BTN_REPL_ALL => {
-                            let needle = get_text(state.hwnd_find_box);
-                            let repl = get_text(state.hwnd_repl_box);
-                            replace_all_in_code(state, &needle, &repl);
-                        }
-                        ID_CHK_UNSAFE | ID_CHK_READ | ID_CHK_WRITE | ID_CHK_NET | ID_CHK_ENV
-                        | ID_CHK_EXEC | ID_CHK_INPUT | ID_CHK_CLIP => {
-                            update_status_and_title(state);
-                        }
-                        ID_BTN_SEND => {
-                            let line = get_text(state.hwnd_in).replace(['\r', '\n'], "");
-                            set_text(state.hwnd_in, "");
-                            let guard = state.child_stdin.lock().unwrap();
-                            if let Some(raw_in) = *guard {
-                                append_out(state.hwnd_out, &format!("> {}\n", line));
-                                let payload = format!("{}\n", line);
-                                let mut written: u32 = 0;
-                                unsafe {
-                                    WriteFile(
-                                        raw_in as Handle,
-                                        payload.as_ptr(),
-                                        payload.len() as u32,
-                                        &mut written,
-                                        null_mut(),
-                                    );
-                                }
-                            } else {
-                                append_out(
+                            if state.out_prev_proc != 0 {
+                                SetWindowLongPtrW(
                                     state.hwnd_out,
-                                    "[No running process to receive input]\n",
+                                    GWLP_WNDPROC,
+                                    state.out_prev_proc,
                                 );
                             }
-                        }
-                        ID_CHK_DARK => {
-                            state.dark_mode = is_checked(state.hwnd_chk_dark);
-                            apply_theme_to_window(state);
-                        }
-                        _ => {}
-                    }
-                }
-                0
-            }
-            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
-                if !state_ptr.is_null() {
-                    let state = unsafe { &*state_ptr };
-                    let ctrl = lparam as Hwnd;
-                    let hdc = wparam as *mut c_void;
-                    let dark = state.dark_mode;
-                    if ctrl == state.hwnd_gutter {
-                        unsafe {
-                            SetTextColor(
-                                hdc,
-                                if dark {
-                                    CLR_DARK_MUTED
-                                } else {
-                                    CLR_LIGHT_MUTED
-                                },
-                            );
-                            SetBkColor(
-                                hdc,
-                                if dark {
-                                    CLR_DARK_GUTTER_BG
-                                } else {
-                                    CLR_LIGHT_GUTTER_BG
-                                },
-                            );
-                        }
-                        return (if dark {
-                            state.brushes.gutter_bg
-                        } else {
-                            state.brushes.light_gutter_bg
-                        }) as Lresult;
-                    }
-                    if ctrl == state.hwnd_code
-                        || ctrl == state.hwnd_out
-                        || ctrl == state.hwnd_in
-                        || ctrl == state.hwnd_tree
-                        || ctrl == state.hwnd_flags
-                        || ctrl == state.hwnd_find_box
-                        || ctrl == state.hwnd_repl_box
-                    {
-                        unsafe {
-                            SetTextColor(hdc, if dark { CLR_DARK_TEXT } else { CLR_LIGHT_TEXT });
-                            SetBkColor(
-                                hdc,
-                                if dark {
-                                    CLR_DARK_EDITOR_BG
-                                } else {
-                                    CLR_LIGHT_EDITOR_BG
-                                },
-                            );
-                        }
-                        return (if dark {
-                            state.brushes.editor_bg
-                        } else {
-                            state.brushes.light_editor_bg
-                        }) as Lresult;
-                    }
-                    unsafe {
-                        SetTextColor(hdc, if dark { CLR_DARK_TEXT } else { CLR_LIGHT_TEXT });
-                        SetBkColor(
-                            hdc,
-                            if dark {
-                                CLR_DARK_WIN_BG
-                            } else {
-                                CLR_LIGHT_WIN_BG
-                            },
-                        );
-                    }
-                    return (if dark {
-                        state.brushes.win_bg
-                    } else {
-                        state.brushes.light_win_bg
-                    }) as Lresult;
-                }
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
-            WM_APP_OUT => {
-                let text_box = unsafe { Box::from_raw(lparam as *mut String) };
-                if !state_ptr.is_null() {
-                    let state = unsafe { &*state_ptr };
-                    append_out(state.hwnd_out, &text_box);
-                }
-                0
-            }
-            WM_APP_DONE => {
-                if !state_ptr.is_null() {
-                    let state = unsafe { &*state_ptr };
-                    append_out(
-                        state.hwnd_out,
-                        &format!("\n[Exited with code {}]\n", wparam),
-                    );
-                }
-                0
-            }
-            WM_CLOSE => {
-                if !state_ptr.is_null() {
-                    let state = unsafe { &mut *state_ptr };
-                    sync_active_tab_content(state);
-                    for i in 0..state.tabs.len() {
-                        if state.tabs[i].dirty && !confirm_tab_close(hwnd, state, i) {
-                            return 0;
+                            DeleteObject(state.mono_font);
+                            DeleteObject(state.ui_font);
+                            state.brushes.destroy();
                         }
                     }
+                    unsafe { PostQuitMessage(0) };
+                    0
                 }
-                unsafe { DestroyWindow(hwnd) };
-                0
+                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
             }
-            WM_DESTROY => {
-                unsafe { KillTimer(hwnd, ID_TIMER_SYNC) };
-                if !state_ptr.is_null() {
-                    let state = unsafe { Box::from_raw(state_ptr) };
-                    stop_child(&state);
-                    unsafe {
-                        if state.out_prev_proc != 0 {
-                            SetWindowLongPtrW(state.hwnd_out, GWLP_WNDPROC, state.out_prev_proc);
-                        }
-                        DeleteObject(state.mono_font);
-                        DeleteObject(state.ui_font);
-                        state.brushes.destroy();
-                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    }
-                }
-                unsafe { PostQuitMessage(0) };
-                0
-            }
-            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-        }
+        }))
+        .unwrap_or(0)
     }
 
     pub fn launch_gui(initial_file: Option<&str>) -> Result<(), String> {
@@ -3415,10 +3610,22 @@ mod win32_gui {
             WS_TABSTOP | BS_AUTOCHECKBOX,
             ui_font,
         );
+        px += 52;
+        let hwnd_chk_audio = mk_ctrl(
+            &btn_cls,
+            "+Audio",
+            px,
+            38,
+            56,
+            22,
+            ID_CHK_AUDIO,
+            WS_TABSTOP | BS_AUTOCHECKBOX,
+            ui_font,
+        );
         let hwnd_lbl_flags = mk_ctrl(
             &stat_cls,
             "Flags:",
-            444,
+            502,
             40,
             40,
             20,
@@ -3429,7 +3636,7 @@ mod win32_gui {
         let hwnd_flags = mk_ctrl(
             &edit_cls,
             "",
-            486,
+            544,
             38,
             400,
             22,
@@ -3701,7 +3908,9 @@ mod win32_gui {
             hwnd_chk_exec,
             hwnd_chk_input,
             hwnd_chk_clip,
+            hwnd_chk_audio,
             hwnd_close_tab,
+            hwnd_setup_dlg: null_mut(),
             tab_buttons,
             hwnd_find_box,
             hwnd_repl_box,
@@ -3725,13 +3934,14 @@ mod win32_gui {
             child_proc: Arc::new(Mutex::new(None)),
             child_job: Arc::new(Mutex::new(None)),
             child_stdin: Arc::new(Mutex::new(None)),
+            out_queue: Arc::new(Mutex::new(VecDeque::new())),
         });
 
         populate_project_tree(&mut state);
         load_tab_into_editor(&mut state, 0);
         apply_theme_to_window(&state);
 
-        let raw_ptr = Box::into_raw(state);
+        let raw_ptr = Box::into_raw(Box::new(RefCell::new(*state)));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
             SetTimer(hwnd, ID_TIMER_SYNC, 80, null());
@@ -3765,11 +3975,20 @@ mod win32_gui {
                     unsafe { SendMessageW(hwnd, WM_COMMAND, ID_BTN_NEW, 0) };
                     continue;
                 } else if ctrl && (msg.w_param == 0x46 || msg.w_param == 0x48) {
-                    let st_ref = unsafe { &*raw_ptr };
-                    if !st_ref.find_visible {
-                        unsafe { SendMessageW(hwnd, WM_COMMAND, ID_BTN_FIND_TOGGLE, 0) };
-                    } else {
-                        unsafe { SetFocus(st_ref.hwnd_find_box) };
+                    let st_ptr =
+                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<GuiState>;
+                    if !st_ptr.is_null() {
+                        let visible_and_box = unsafe { &*st_ptr }
+                            .try_borrow()
+                            .ok()
+                            .map(|s| (s.find_visible, s.hwnd_find_box));
+                        if let Some((vis, fbox)) = visible_and_box {
+                            if !vis {
+                                unsafe { SendMessageW(hwnd, WM_COMMAND, ID_BTN_FIND_TOGGLE, 0) };
+                            } else {
+                                unsafe { SetFocus(fbox) };
+                            }
+                        }
                     }
                     continue;
                 } else if msg.w_param == VK_F3 {

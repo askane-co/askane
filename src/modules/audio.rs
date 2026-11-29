@@ -305,6 +305,9 @@ pub(crate) fn parse_loop_override_opt(val: Option<&Value>) -> Result<Option<(u64
             }
             let a = num_as_u64(&items[0], "loop_points[0]")?;
             let b = num_as_u64(&items[1], "loop_points[1]")?;
+            if a >= b {
+                return Err(err_bad_opt("loop_points requires start_frame < end_frame"));
+            }
             return Ok(Some((a, b)));
         } else if !matches!(lp, Value::Bool(_) | Value::Unit) {
             return Err(err_bad_opt("loop_points expects [start_frame, end_frame]"));
@@ -313,10 +316,14 @@ pub(crate) fn parse_loop_override_opt(val: Option<&Value>) -> Result<Option<(u64
     let ls = map.get("loop_start");
     let le = map.get("loop_end");
     match (ls, le) {
-        (Some(a), Some(b)) => Ok(Some((
-            num_as_u64(a, "loop_start")?,
-            num_as_u64(b, "loop_end")?,
-        ))),
+        (Some(a), Some(b)) => {
+            let start = num_as_u64(a, "loop_start")?;
+            let end = num_as_u64(b, "loop_end")?;
+            if start >= end {
+                return Err(err_bad_opt("loop_start must be < loop_end"));
+            }
+            Ok(Some((start, end)))
+        }
         (None, None) => Ok(None),
         _ => Err(err_bad_opt(
             "loop_start and loop_end must both be supplied together",
