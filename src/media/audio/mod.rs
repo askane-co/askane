@@ -1,4 +1,8 @@
+pub mod compressed;
+pub mod flac;
 pub mod mixer;
+pub mod mp3;
+pub mod ogg;
 pub mod sound;
 pub mod synth;
 pub mod wav;

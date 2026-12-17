@@ -183,3 +183,15 @@ locals после ошибки, instruction budget, блокировки private
    - в `process.run()` на Windows устранён перехват `.bat`/`.cmd` из CWD (`resolve_windows_command` ищет `.exe` только по абсолютным каталогам `PATH` вне `sandbox_root`) и привязка к Job Object выполняется через `CREATE_SUSPENDED` до запуска потока;
    - системные DLL загружаются с `LOAD_LIBRARY_SEARCH_SYSTEM32`; в `gui.rs`, `gfx.rs`, `ui.rs` добавлены `catch_unwind` и безопасный `RefCell::try_borrow`; устранены raw-pointer утечки/гонки в `gui.rs`, `audio_backend.rs` и `mem.rs` (непрозрачная таблица дескрипторов с `Drop`);
    - устранены паники и OOM-бомбы без предварительного списания бюджета в медиакодеках, парсерах `toml`/`json`/`csv`/`lsp`, `scene`/`gltf`/`tiled`/`terrain`/`cubemap` и `buffer`.
+
+
+## Укрепление безопасности и OS-изоляция (0.21.0)
+
+1. **OS-песочница и дескрипторная проверка ФС (`platform/os_sandbox.rs`, `platform/os_fs.rs`, `modules/fs.rs`, `modules/http.rs`):**
+   - добавлен флаг `--os-sandbox`, запускающий скрипт в дочернем изолированном воркере: на Windows с Restricted Token уровня Low Integrity (`S-1-16-4096`) и вложенным Job Object (`KILL_ON_JOB_CLOSE`), на Linux с `PR_SET_NO_NEW_PRIVS` и ресурсными `RLIMIT_*`;
+   - открытые файловые дескрипторы проверяются после открытия на отсутствие подмены симлинками и NTFS reparse-points (`os_fs.rs`), снижая TOCTOU-окно;
+   - в Windows WinHTTP отключены системные прокси (`WINHTTP_ACCESS_TYPE_NO_PROXY`), добавлено предварительное разрешение адресов через `getaddrinfo` с SSRF-валидацией на каждом hop редиректа и привязкой сокета к провалидированному IP (DNS rebinding pinning).
+2. **Безопасность новых парсеров и декодеров (`raster.rs`, `font_ttf.rs`, `media/audio/{flac,mp3,ogg,compressed}.rs`):**
+   - модули программного 3D-растеризатора (`raster`) и TrueType-рендерера (`font_ttf`) скомпилированы под `#![forbid(unsafe_code)]`; декодеры сжатого аудио (`FLAC`, `MP3`, `Ogg Vorbis`) не используют `unsafe`;
+   - TrueType-парсер не исполняет и пропускает хинтинг-байткод (`fpgm`, `prep`, `cvt `, инструкции `glyf`), ограничивает вложенность составных глифов (`depth <= 8`), размер файла (`16 MiB`) и аллокации в `BudgetCore`;
+   - сжатые аудиоформаты требуют явного opt-in `audio.load(src, #{ compressed: true })`, запрещены под `--deterministic` (`E_AUDIO_NONDET`) и покрыты fuzz-тестами на нулевые Rust-паники.

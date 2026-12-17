@@ -21,13 +21,14 @@ Release roadmap for Askane, separated into completed milestones, immediate fixes
 | `0.19.0` | **Done** | Bytecode cache (`.askc` / `--no-cache`), streaming & directory `fs` (`read_lines`/`open_lines`/`write_stream`/`walk`/`copy_dir`/`temp_file`), `fmt --diff`/`--stdin` + `[fmt] indent`, `test --filter`, `gfx` sprite sheets, `mouse_pressed`, normalized `delta` & cross-platform `headless` |
 | `0.20.0` | **Done** | Expanded media & world engine (`media::image` PNG/BMP/TGA/QOI/GIF/baseline JPEG, multi-channel `audio` `Mixer`/`Voice`/`Music`/`Bus` + `WAV`/`PCM`/`ADPCM`/`render_offline`, software `Surface` + DepthBuffer + fonts, Tiled maps, `.r16` terrain, `.obj`/`.mtl`/`.gltf`/`.glb` meshes, lighting/postfx, `TypedBuffer`, VM speedup `65-75+`, cross-platform HAL, `askane bundle`, `askane lsp`) |
 | `0.20.1` | **Done** | Red-team security hardening (`SEC-01..SEC-36`: NTFS junction/symlink escape prevention, closure/hook isolation, `.askc`/bundle tamper checks, opaque handles, SSRF & TLS IP/SNI validation), zero-panic parser/media bounds & unsafe fixes, HAL parity, `731`-symbol `registry.rs`/doc parity & arity verification, Stage 3 scripting DX (`UTF-8 BOM`, `eprint`/`eprintln`, `-- <args>`, `sys.exit`, `http.request`, `regex.captures`) |
-| `0.21.0 - 0.22.0` | **Exploratory** | Software triangle rasterizer, fuzzed TTF fonts, opt-in compressed audio (`FLAC`/`MP3`/`OGG`), fuzzing corpus, AppContainer/DNS hardening, dedicated `0.22` `gfx3d` 3D module (camera, PBR, IBL, lighting, skinning) over frozen `0.20` contracts & baseline JIT exploration |
+| `0.21.0` | **Done** | VM throughput + LTO & iterative `Drop` (`bench` gates + grammar/bytecode fuzz corpus), WinHTTP DNS IP pinning, handle-verified `fs`, `--os-sandbox` OS worker isolation, breaking DX (`read_line()` EOF -> `unit`, `term` non-TTY disable), `#![forbid(unsafe_code)]` software triangle rasterizer (`gfx.triangle*`, `gfx.draw_mesh`, `mesh.create`), `.ttf` font rasterizer (`gfx.font_load_ttf`), opt-in `FLAC`/`MP3`/`OGG`, and `CHANGELOG.md` |
+| `0.22.0` | **Exploratory** | Dedicated `gfx3d` 3D module (perspective camera, PBR, IBL, lighting, shadows, skinning) over frozen `0.20` contracts, optional `--allow-ffi`, and baseline JIT/AOT exploration |
 
 ---
 
 ## Zero-Crate Philosophy and Trade-offs
 
-Askane targets a compact single-binary runtime (~7.5 MiB on Windows in `0.20.1`) without pulling dozens of third-party crates into `Cargo.lock`. In practice, this follows two rules:
+Askane targets a compact single-binary runtime (~6.1 MiB on Windows in `0.21.0`) without pulling dozens of third-party crates into `Cargo.lock`. In practice, this follows two rules:
 
 1. **Simple parsers and core algorithms are written in-house.** The lexer, parser, compiler, bytecode VM, JSON, CSV, INI, URL, BMP decoder, CRC32/SHA-256, and a bounded linear-time `regex` subset live in the codebase with strict input-size limits.
 2. **OS cryptography, process isolation, and UI are delegated to the platform.** CSPRNG (`BCryptGenRandom`), dialogs/windows, audio (`winmm.dll`), clipboard, and Job Objects use native Windows system libraries instead of reimplementing OS primitives from scratch. Where cross-platform portability or complex standards are needed (TLS/HTTPS, compression, embedded DB engines), the trade-off between system APIs, a minimal audited crate, or a bounded built-in subset is evaluated per feature.
@@ -153,17 +154,31 @@ Designed around a clean `Core` + `Extension` architecture (zero external Rust cr
   - Audited and aligned all 731 `FN_DOCS` + `GLOBAL_BUILTINS` signatures, arities, and return types in `src/registry.rs`, adding `parse_signature_arity_bounds` validation into `check_registry_integrity()` and tests.
   - Added scripting ergonomics: UTF-8 BOM skipping in lexer, `eprint`/`eprintln`, `askane ... -- <args>` script arg passthrough, `sys.exit([code])` clean unwind in CLI scripts, `http.request`, `regex.captures`, and `term` enhancements.
 
+### `0.21.0` - Software 3D Rasterizer, TTF Fonts, Compressed Audio, OS Isolation & Release Hygiene `[Done]`
+
+- **Stage 1 - Performance, Iterative Drop & Fuzzing:**
+  - Enabled `[profile.release]` `lto = "thin"` and `codegen-units = 1`, keeping release binary size around `6.1 MiB`, cold startup near `~41 ms`, and restoring VM benchmark score (`~68.7` strict score);
+  - replaced recursive `Drop` for containers with iterative container unwinding in `value.rs`, added grammar + bytecode fuzz corpus tests (`zero panics`), and added CI-style gates in `bench/run_bench.ps1`.
+- **Stage 2 - OS Hardening, DNS Pinning & Breaking DX Cleanup:**
+  - added WinHTTP `getaddrinfo` pre-resolution + SSRF checks on every redirect hop with `WINHTTP_ACCESS_TYPE_NO_PROXY` and IP-pinned connections (`src/modules/http.rs`);
+  - added handle-based OS filesystem verification (`src/platform/os_fs.rs`) checking opened descriptors against symlink/reparse-point substitution;
+  - added `--os-sandbox` (`src/platform/os_sandbox.rs`) running scripts in a child worker under Windows Low Integrity (`S-1-16-4096`) Restricted Token + nested Job Object or Linux `PR_SET_NO_NEW_PRIVS` + `RLIMIT_*`;
+  - shipped `0.21.0` breaking cleanup: `read_line()` returns `unit` on EOF, and `term.*` disables ANSI styling automatically on non-TTY stdout.
+- **Stage 3 - Software 3D Triangle Rasterizer (`src/raster.rs`, `#![forbid(unsafe_code)]`):**
+  - layered directly over the `0.20` `Surface`, NDC `[0, 1]` RH `DepthBuffer`, `geom` matrices, and `MeshData`: `mesh.create`, `gfx.triangle`, `gfx.triangle_shaded`, `gfx.draw_mesh`, and `gfx.clear_depth`;
+  - supports RH view-frustum clipping, backface culling, top-left fill convention, perspective-correct Z/UV interpolation, and directional/flat Lambertian shading.
+- **Stage 4 - TrueType (`.ttf`) & Opt-in Compressed Audio (`src/font_ttf.rs`, `src/media/audio/{flac,mp3,ogg,compressed}.rs`):**
+  - added `#![forbid(unsafe_code)]` TrueType SFNT parser & 4x4 Bezier rasterizer (`gfx.font_load_ttf`) with hinting bytecode (`fpgm`/`prep`/`cvt `/`glyf`) disabled and skipped;
+  - added pure-Rust zero-`unsafe` decoders for **FLAC**, **MP3**, and **Ogg Vorbis I** gated behind `audio.load(src, #{ compressed: true })` and blocked under `--deterministic` (`E_AUDIO_NONDET`).
+- **Stage 5 - Release Discipline:**
+  - added `CHANGELOG.md` (with platform matrix & compatibility notes), updated `SECURITY.md`, `SECURITY_AUDIT.md`, `docs/SYNTAX.md`, and bumped workspace/bytecode cache version to `0.21.0` across `63` modules (`737` synced symbols).
+
 ---
 
-## Long-Term Ideas (`0.21 - 0.22`, `Exploratory`)
+## Long-Term Ideas (`0.22`, `Exploratory`)
 
 These items are tracked across future milestones as exploratory directions rather than committed release scope, and promote to `Planned` once prerequisites land:
 
-- **`0.21` - Rasterizer, Fuzzing, Hardening & Release Discipline:**
-  - software triangle rasterizer layered cleanly over the `0.20` `Surface`, `DepthBuffer`, and `MeshData`;
-  - fuzzed TTF font support (with hinting bytecode disabled) and opt-in compressed audio (`FLAC`/`MP3`/`OGG`) outside `--deterministic`;
-  - continuous benchmark suite tracking startup, VM throughput, and release binary size regressions, plus lexer/parser/compiler/verifier/VM fuzzing guaranteeing zero Rust panics on malformed inputs;
-  - OS isolation hardening (Windows AppContainer / low-integrity worker, `http` DNS rebinding pinning, handle-based directory I/O), `CHANGELOG.md`, and release checksums.
 - **`0.22` - Dedicated 3D Module (`gfx3d`) & Native Acceleration:**
   - dedicated `gfx3d` module (perspective camera, meshes, PBR materials, IBL, lighting, shadows, and skeletal skinning) built directly on the frozen `0.20` contracts (`TypedBuffer`, `geom`, `MeshData`, `Material`, NDC `[0, 1]` depth);
   - optional `ffi` module (`.dll`/`.so` gated behind `--allow-ffi`) and baseline JIT / AOT exploration for hot numeric kernels while preserving Askane's zero-crate simplicity.

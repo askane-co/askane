@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-use std::rc::Rc;
 
 use crate::modules::build_module;
 use crate::value::Value;
@@ -76,7 +74,7 @@ pub(crate) fn str_split(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         )?;
         text.split(sep).map(Value::from_str).collect()
     };
-    Ok(Value::List(Rc::new(RefCell::new(parts))))
+    Ok(Value::list(parts))
 }
 
 pub(crate) fn str_trim(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -258,7 +256,7 @@ pub(crate) fn str_lines(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             .saturating_add(text.len()),
     )?;
     let lines: Vec<Value> = text.lines().map(Value::from_str).collect();
-    Ok(Value::List(Rc::new(RefCell::new(lines))))
+    Ok(Value::list(lines))
 }
 
 fn pad_impl(
@@ -498,10 +496,10 @@ fn split_once_impl(vm: &mut VM, args: &[Value], rev: bool, name: &str) -> Result
     match res {
         Some((l, r)) => {
             vm.charge_alloc(text.len())?;
-            Ok(Value::List(Rc::new(RefCell::new(vec![
+            Ok(Value::list(vec![
                 Value::from_str(l),
                 Value::from_str(r),
-            ]))))
+            ]))
         }
         None => Ok(Value::Unit),
     }

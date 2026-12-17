@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -32,7 +31,7 @@ fn json_parse(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("json.parse(): input exceeds 32 MiB limit".to_string());
     }
     vm.charge_work((raw.len() as u64) / 32 + 1)?;
-    let budget = std::sync::Arc::clone(vm.budget_core());
+    let budget = vm.budget_core().as_ref();
     let deadline = || vm.check_timeout();
     let mut parser = JsonParser::with_limits_and_budget(
         raw,
@@ -43,6 +42,7 @@ fn json_parse(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         Some(budget),
     );
     let val = parser.parse_value()?;
+    parser.flush_pending_alloc()?;
     parser.skip_ws();
     if !parser.is_eof() {
         return Err("json.parse(): trailing characters after JSON value".to_string());
@@ -355,7 +355,7 @@ struct JsonParser<'a> {
     max_nodes: usize,
     max_scalar_bytes: usize,
     deadline: Option<&'a dyn Fn() -> Result<(), String>>,
-    budget: Option<std::sync::Arc<crate::budget::BudgetCore>>,
+    budget: Option<&'a crate::budget::BudgetCore>,
     pending_alloc: usize,
     intern_cache: FastMap<&'a str, Rc<String>>,
 }
@@ -377,7 +377,7 @@ impl<'a> JsonParser<'a> {
         max_depth: usize,
         max_scalar_bytes: usize,
         deadline: Option<&'a dyn Fn() -> Result<(), String>>,
-        budget: Option<std::sync::Arc<crate::budget::BudgetCore>>,
+        budget: Option<&'a crate::budget::BudgetCore>,
     ) -> Self {
         Self {
             bytes: input.as_bytes(),
@@ -394,10 +394,22 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    #[inline(always)]
     fn charge_alloc(&mut self, bytes: usize) -> Result<(), String> {
-        if let Some(ref b) = self.budget {
+        if self.budget.is_some() {
             self.pending_alloc = self.pending_alloc.saturating_add(bytes);
             if self.pending_alloc >= 4096 {
+                return self.flush_pending_alloc();
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_pending_alloc(&mut self) -> Result<(), String> {
+        if let Some(b) = self.budget {
+            if self.pending_alloc > 0 {
                 let amt = self.pending_alloc as u64;
                 self.pending_alloc = 0;
                 b.charge_alloc(amt)?;
@@ -724,7 +736,7 @@ impl<'a> JsonParser<'a> {
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(Value::List(Rc::new(RefCell::new(items))));
+            return Ok(Value::list(items));
         }
         loop {
             items.push(self.parse_value()?);
@@ -740,7 +752,7 @@ impl<'a> JsonParser<'a> {
                 _ => return Err("json.parse(): expected ',' or ']' in array".to_string()),
             }
         }
-        Ok(Value::List(Rc::new(RefCell::new(items))))
+        Ok(Value::list(items))
     }
 
     fn parse_object(&mut self) -> Result<Value, String> {

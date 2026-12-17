@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::media::audio::wav::decode_wav_sound;
@@ -265,7 +264,7 @@ fn assets_entries(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         .into_iter()
         .map(Value::from_str)
         .collect();
-    Ok(Value::List(Rc::new(RefCell::new(list))))
+    Ok(Value::list(list))
 }
 
 fn assets_set_budget(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {

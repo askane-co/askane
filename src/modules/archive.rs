@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -389,7 +388,7 @@ fn archive_list(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             Value::dict(map)
         })
         .collect();
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn archive_read_entry(vm: &mut VM, args: &[Value]) -> Result<Value, String> {

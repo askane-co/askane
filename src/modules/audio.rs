@@ -15,6 +15,7 @@ use crate::media::audio::sound::{AudioEvent, MusicStatus, SoundData};
 use crate::media::audio::synth::{
     NoiseColor, NoiseOpts, ToneOpts, Waveform, from_samples_f32, synth_noise, synth_tone,
 };
+use crate::media::audio::compressed::{decode_compressed_sound, detect_compressed_codec};
 use crate::media::audio::wav::{decode_wav_sound, encode_wav_s16le};
 use crate::media::audio::{
     ENGINE_RATE, MAX_BUSES, MAX_FADE_MS, MAX_MUSICS, MAX_VOICES, QUANTUM,
@@ -117,7 +118,7 @@ fn make_handle_def(
         field_names,
         field_index,
         field_defaults,
-        methods: method_map,
+        methods: method_map.into_inner(),
     })
 }
 
@@ -475,18 +476,59 @@ fn audio_poll_errors(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         }
         list.push(Value::dict(d));
     }
-    Ok(Value::List(Rc::new(RefCell::new(list))))
+    Ok(Value::list(list))
+}
+
+fn parse_audio_load_compressed_opt(val: Option<&Value>) -> Result<bool, String> {
+    let Some(v) = val else {
+        return Ok(false);
+    };
+    if matches!(v, Value::Unit) {
+        return Ok(false);
+    }
+    let Value::Dict(dict) = v else {
+        return Err(err_bad_opt(format!(
+            "audio load opts must be dict, got '{}'",
+            v.type_name()
+        )));
+    };
+    let map = dict.borrow();
+    if let Some(cv) = map.get("compressed").or_else(|| map.get("allow_compressed")) {
+        if !matches!(cv, Value::Unit) {
+            return match cv {
+                Value::Bool(b) => Ok(*b),
+                other => Err(err_bad_opt(format!(
+                    "audio.load() opts.compressed must be bool, got '{}'",
+                    other.type_name()
+                ))),
+            };
+        }
+    }
+    Ok(false)
 }
 
 fn audio_load(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.is_empty() || args.len() > 2 {
         return Err(err_bad_opt("audio.load() expects (path_or_bytes, [opts])"));
     }
+    let allow_compressed = parse_audio_load_compressed_opt(args.get(1))?;
     let loop_override = parse_loop_override_opt(args.get(1))?;
     let bytes: Vec<u8> = match &args[0] {
         Value::Str(path) => read_asset_bytes(vm, path)?.0,
         other => other.as_bytes_cow("audio.load()")?.into_owned(),
     };
+    if let Some(codec) = detect_compressed_codec(&bytes) {
+        let snd = decode_compressed_sound(
+            codec,
+            &bytes,
+            loop_override,
+            allow_compressed,
+            vm.is_deterministic(),
+            Some(vm.budget_core()),
+            Some(&|| vm.check_timeout()),
+        )?;
+        return Ok(Value::Sound(Rc::new(snd)));
+    }
     let snd = decode_wav_sound(
         &bytes,
         loop_override,
@@ -837,7 +879,7 @@ fn audio_render_offline(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if return_pcm {
         vm.charge_alloc(stereo.len().saturating_mul(std::mem::size_of::<Value>()))?;
         let vals = stereo.into_iter().map(|s| Value::Float(s as f64)).collect();
-        Ok(Value::List(Rc::new(RefCell::new(vals))))
+        Ok(Value::list(vals))
     } else {
         let wav = encode_wav_s16le(&stereo, ENGINE_RATE);
         vm.charge_alloc(wav.len())?;

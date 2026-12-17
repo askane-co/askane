@@ -41,7 +41,7 @@ fn make_signal_def() -> Rc<StructDef> {
         field_names,
         field_index,
         field_defaults: vec![None; 4],
-        methods,
+        methods: methods.into_inner(),
     })
 }
 
@@ -83,7 +83,7 @@ fn sig_new(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         def,
         fields: RefCell::new(vec![
             args[0].clone(),
-            Value::List(Rc::new(RefCell::new(Vec::new()))),
+            Value::list(Vec::new()),
             Value::Int(1),
             Value::Int(0),
         ]),
@@ -125,7 +125,7 @@ fn sig_set(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         fields[0] = new_val.clone();
         fields[3] = Value::Int(depth + 1);
         let cbs: Vec<Value> = match &fields[1] {
-            Value::List(l) => l.borrow().clone(),
+            Value::List(l) => l.borrow().0.clone(),
             _ => Vec::new(),
         };
         (depth, cbs)
@@ -183,10 +183,10 @@ fn sig_watch(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     fields[2] = Value::Int(id + 1);
     if let Value::List(list) = &fields[1] {
         list.borrow_mut()
-            .push(Value::List(Rc::new(RefCell::new(vec![
+            .push(Value::list(vec![
                 Value::Int(id),
                 args[1].clone(),
-            ]))));
+            ]));
     }
     Ok(Value::Int(id))
 }

@@ -219,7 +219,7 @@ fn scene_entities(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         d.insert("aabb".to_string(), aabb_to_val(vm, ent.world_aabb)?);
         out.push(Value::dict(d));
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn scene_draw(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {

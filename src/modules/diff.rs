@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -96,7 +95,7 @@ fn diff_lines(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         .into_iter()
         .map(|(tag, line)| Value::from_str(format!("{} {}", tag, line)))
         .collect();
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn diff_format(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -242,5 +241,5 @@ fn diff_values(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         vm, "", &args[0], &args[1], &mut out, 0, &mut seen, &mut steps,
     )?;
     vm.charge_alloc(out.len().saturating_mul(160))?;
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }

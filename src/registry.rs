@@ -119,8 +119,8 @@ pub const GLOBAL_BUILTINS: &[(&str, &str, &str)] = &[
     ("println", "println(...args) -> unit", "Write space-separated formatted values to stdout followed by newline"),
     ("eprint", "eprint(...args) -> unit", "Write space-separated formatted values to stderr without a trailing newline"),
     ("eprintln", "eprintln(...args) -> unit", "Write space-separated formatted values to stderr followed by newline"),
-    ("read_line", "read_line() -> str", "Read one bounded line from stdin (returns \"\" on EOF)"),
-    ("read_line_opt", "read_line_opt() -> str | unit", "Read one bounded line from stdin, returning `unit` on EOF"),
+    ("read_line", "read_line() -> str | unit", "Read one bounded line from stdin, returning `unit` on EOF"),
+    ("read_line_opt", "read_line_opt() -> str | unit", "Deprecated alias for `read_line()` returning `unit` on EOF"),
     ("stdin_read_all", "stdin_read_all() -> str", "Read all bounded UTF-8 text from stdin (up to 16 MiB)"),
     ("stdin_read_bytes", "stdin_read_bytes() -> bytes", "Read all bounded raw bytes from stdin (up to 16 MiB)"),
     ("len", "len(x) -> int", "Return element, char, or byte length of str/bytes/list/dict/set/range"),
@@ -291,7 +291,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("audio", "sink_name", "audio.sink_name() -> str", "Return active backend sink name (waveout, alsa, null, virtual)"),
     fd("audio", "state", "audio.state() -> dict", "Return active mixer metrics (voices, clock_ms, sample_rate, sink)"),
     fd("audio", "poll_errors", "audio.poll_errors() -> list", "Drain bounded audio underrun/fallback/device-stopped event queue"),
-    fdc("audio", "load", "audio.load(path_or_bytes, [opts]) -> Sound", "Load WAV sound asset from path or bytes with decode bounds", "--allow-read"),
+    fdc("audio", "load", "audio.load(path_or_bytes, [opts]) -> Sound", "Load WAV sound (or opt-in FLAC/MP3/OGG with `{compressed: true}` outside `--deterministic`)", "--allow-read"),
     fdc("audio", "stream", "audio.stream(path_or_bytes, [opts]) -> Music", "Open bounded streaming music handle from path or bytes", "--allow-read"),
     fdc("audio", "music_load", "audio.music_load(path_or_bytes, [opts]) -> Music", "Alias for audio.stream()", "--allow-read"),
     fd("audio", "music_play", "audio.music_play(music, [opts]) -> unit", "Start or resume a music stream"),
@@ -601,6 +601,10 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("gfx", "text", "gfx.text(x, y, text, r, g, b) -> unit", "Draw text onto main native window"),
     fd("gfx", "rect_outline", "gfx.rect_outline(x, y, w, h, r, g, b) -> unit", "Stroke 1px rectangle outline"),
     fd("gfx", "circle_outline", "gfx.circle_outline(cx, cy, rad, r, g, b) -> unit", "Stroke circle outline"),
+    fd("gfx", "triangle", "gfx.triangle(x0, y0, x1, y1, x2, y2, r, g, b) -> unit", "Draw filled 2D triangle honoring active camera and clip"),
+    fd("gfx", "triangle_shaded", "gfx.triangle_shaded(v0, v1, v2, [opts]) -> int", "Rasterize vertex-colored/textured triangle with optional depth test, returning drawn pixel count"),
+    fd("gfx", "draw_mesh", "gfx.draw_mesh(mesh_or_model, mvp, [opts]) -> dict", "Software-rasterize 3D Mesh/Model using clip-space frustum clipping, depth buffer, and Lambert lighting"),
+    fd("gfx", "clear_depth", "gfx.clear_depth([target]) -> unit", "Clear depth buffer of active target or surface without clearing color pixels"),
     fd("gfx", "width", "gfx.width() -> int", "Return active render target width in pixels"),
     fd("gfx", "height", "gfx.height() -> int", "Return active render target height in pixels"),
     fdc("gfx", "load_image", "gfx.load_image(path, [opts]) -> Image", "Load image via sandbox/bundle VFS", "--allow-read"),
@@ -638,7 +642,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("gfx", "draw_surface_scaled", "gfx.draw_surface_scaled(handle, x, y, w, h) -> unit", "Blit scaled offscreen surface"),
     fd("gfx", "draw_surface_keyed", "gfx.draw_surface_keyed(handle, x, y, r, g, b) -> unit", "Blit offscreen surface with colorkey transparency"),
     fd("gfx", "draw_surface_alpha", "gfx.draw_surface_alpha(handle, x, y, alpha) -> unit", "Blit offscreen surface with global alpha 0..255"),
-    fd("gfx", "read_pixel", "gfx.read_pixel(x, y) -> dict", "Inspect pixel RGBA components on active target"),
+    fd("gfx", "read_pixel", "gfx.read_pixel(x, y) -> int", "Return packed 0xAARRGGBB pixel value at (x, y) on active target"),
     fd("gfx", "frame_hash", "gfx.frame_hash() -> str", "Compute deterministic SHA-256 hash over framebuffer for regression tests"),
     fd("gfx", "layer_new", "gfx.layer_new(w, h) -> int", "Create compositable sorted layer handle"),
     fd("gfx", "layer_free", "gfx.layer_free(handle) -> unit", "Release layer handle"),
@@ -658,6 +662,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("gfx", "mouse_world", "gfx.mouse_world() -> Vec2", "Unproject mouse coordinates into 2D world space"),
     fd("gfx", "font_bitmap", "gfx.font_bitmap() -> int", "Return built-in 8x8 deterministic bitmap font handle (0)"),
     fdc("gfx", "font_load_bmfont", "gfx.font_load_bmfont(fnt_path) -> int", "Load BMFont `.fnt` font descriptor and glyph atlas", "--allow-read"),
+    fdc("gfx", "font_load_ttf", "gfx.font_load_ttf(ttf_path) -> int", "Load TrueType `.ttf` outline font (hinting bytecode disabled) into font atlas", "--allow-read"),
     fd("gfx", "font_free", "gfx.font_free(handle) -> unit", "Release custom BMFont handle"),
     fd("gfx", "draw_text", "gfx.draw_text(font, x, y, text, size, color, [align]) -> unit", "Rasterize bitmap or BMFont glyphs onto active surface/target"),
     fd("gfx", "measure_text", "gfx.measure_text(font, text, size) -> dict", "Return pixel width and height metrics for text"),
@@ -811,6 +816,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     fdc("mem", "write_f64", "mem.write_f64(handle, addr, val) -> unit", "Write 64-bit float to process memory", "--unsafe + ASKANE_ENABLE_UNSAFE_MEM=1"),
 
     // mesh
+    fd("mesh", "create", "mesh.create(positions, indices, [opts]) -> Mesh", "Construct procedural Mesh handle from vertex positions, indices, and optional normals/uvs/colors"),
     fdc("mesh", "load", "mesh.load(path, [opts]) -> MeshHandle", "Parse bounded OBJ, glTF JSON, or GLB binary 3D asset", "--allow-read"),
     fd("mesh", "stats", "mesh.stats(mesh) -> dict", "Return vertex/triangle/submesh counts and bounds"),
     fd("mesh", "aabb", "mesh.aabb(mesh) -> dict", "Return `{min, max}` axis-aligned bounding box"),
@@ -901,7 +907,7 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("pprint", "print", "pprint.print(val) -> unit", "Pretty-print value directly to stdout"),
 
     // process
-    fdc("process", "run", "process.run(cmd, [args], [opts]) -> dict", "Run allowlisted child command with optional `{stdin, env, cwd, timeout_ms}` returning `{status, stdout, stderr}`", "--allow-exec"),
+    fdc("process", "run", "process.run(cmd, [args], [opts]) -> dict", "Run allowlisted child command with optional `{stdin, env, cwd, timeout_ms, isolate}` returning `{code, stdout, stderr}`", "--allow-exec"),
 
     // procgen
     fd("procgen", "seed", "procgen.seed(seed) -> unit", "Set active 64-bit deterministic seed for procgen"),
@@ -999,12 +1005,12 @@ pub const FN_DOCS: &[FnDoc] = &[
     fd("task", "timeout", "task.timeout(ms, fn) -> dict", "Execute task body under millisecond deadline"),
 
     // term
-    fd("term", "red", "term.red(s) -> str", "Wrap string in ANSI red foreground escape"),
-    fd("term", "green", "term.green(s) -> str", "Wrap string in ANSI green foreground escape"),
-    fd("term", "yellow", "term.yellow(s) -> str", "Wrap string in ANSI yellow foreground escape"),
-    fd("term", "cyan", "term.cyan(s) -> str", "Wrap string in ANSI cyan foreground escape"),
-    fd("term", "bold", "term.bold(s) -> str", "Wrap string in ANSI bold style"),
-    fd("term", "clear", "term.clear() -> unit", "Clear terminal screen via ANSI escape"),
+    fd("term", "red", "term.red(s) -> str", "Wrap string in ANSI red foreground escape when stdout is a TTY"),
+    fd("term", "green", "term.green(s) -> str", "Wrap string in ANSI green foreground escape when stdout is a TTY"),
+    fd("term", "yellow", "term.yellow(s) -> str", "Wrap string in ANSI yellow foreground escape when stdout is a TTY"),
+    fd("term", "cyan", "term.cyan(s) -> str", "Wrap string in ANSI cyan foreground escape when stdout is a TTY"),
+    fd("term", "bold", "term.bold(s) -> str", "Wrap string in ANSI bold style when stdout is a TTY"),
+    fd("term", "clear", "term.clear() -> unit", "Clear terminal screen when stdout is an interactive TTY"),
     fd("term", "is_tty", "term.is_tty() -> bool", "Return true if stdout is attached to an interactive terminal"),
 
     // terrain

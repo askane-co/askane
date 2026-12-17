@@ -82,11 +82,17 @@ pub fn module() -> Value {
             ("mouse_world", gfx_mouse_world),
             ("font_bitmap", gfx_font_bitmap),
             ("font_load_bmfont", gfx_font_load_bmfont),
+            ("font_load_ttf", gfx_font_load_ttf),
             ("font_free", gfx_font_free),
             ("draw_text", gfx_draw_text),
             ("measure_text", gfx_measure_text),
             ("text_line_height", gfx_text_line_height),
             ("text_width", gfx_text_width),
+            // Stage 3 (v0.21): Software Triangle Rasterizer
+            ("triangle", gfx_triangle),
+            ("triangle_shaded", gfx_triangle_shaded),
+            ("draw_mesh", gfx_draw_mesh),
+            ("clear_depth", gfx_clear_depth),
         ],
         &[],
     )
@@ -2582,7 +2588,7 @@ fn gfx_make_anim(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
                             let Value::List(l) = fv else {
                                 return Err(crate::media::err_bad_opt("anim frames must be list"));
                             };
-                            subset_frames = Some(l.borrow().clone());
+                            subset_frames = Some(l.borrow().0.clone());
                         }
                         unknown => {
                             return Err(crate::media::err_bad_opt(format!(
@@ -2673,7 +2679,7 @@ fn gfx_make_anim(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
                 sub.clone()
             } else if let Value::Dict(root) = &args[0] {
                 if let Some(Value::List(ord)) = root.borrow().get("order") {
-                    ord.borrow().clone()
+                    ord.borrow().0.clone()
                 } else {
                     return Err(crate::media::err_bad_opt(
                         "gfx.make_anim() atlas missing 'order' or 'frames' option",
@@ -3815,6 +3821,53 @@ fn gfx_font_load_bmfont(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     })
 }
 
+fn gfx_font_load_ttf(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    use std::io::Read;
+    if args.len() != 1 {
+        return Err("gfx.font_load_ttf() expects 1 argument (ttf_path)".to_string());
+    }
+    let path = match &args[0] {
+        Value::Str(s) => s.as_str(),
+        other => {
+            return Err(format!(
+                "gfx.font_load_ttf() expects a string path, got '{}'",
+                other.type_name()
+            ));
+        }
+    };
+    gfx_state::bind_budget(vm.budget_core());
+    let ttf_bytes = match vm.vfs_read_bytes(path)? {
+        crate::bundle::VfsRead::PakBytes(b) => {
+            if b.len() > crate::font_ttf::MAX_TTF_FILE_BYTES {
+                return Err("gfx.font_load_ttf(): .ttf file exceeds 16 MiB limit".to_string());
+            }
+            b
+        }
+        crate::bundle::VfsRead::DiskPath(resolved) => {
+            let file = crate::modules::fs::open_verified_read(
+                vm,
+                &resolved,
+                path,
+                "gfx.font_load_ttf",
+            )?;
+            let mut bytes = Vec::new();
+            file.take(crate::font_ttf::MAX_TTF_FILE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("gfx.font_load_ttf('{}'): {}", path, e))?;
+            if bytes.len() > crate::font_ttf::MAX_TTF_FILE_BYTES {
+                return Err("gfx.font_load_ttf(): .ttf file exceeds 16 MiB limit".to_string());
+            }
+            bytes
+        }
+    };
+    let budget_core = vm.budget_core().clone();
+    let ttf = crate::font_ttf::parse_ttf_bytes(&ttf_bytes, Some(&budget_core))?;
+    gfx_state::FONTS.with(|fonts| {
+        let id = fonts.borrow_mut().register_ttf(ttf)?;
+        Ok(Value::Int(id as i64))
+    })
+}
+
 fn gfx_font_free(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.len() != 1 {
         return Err("gfx.font_free() expects 1 argument (font_id)".to_string());
@@ -3916,6 +3969,529 @@ fn gfx_text_width(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let size = as_int(&args[2], "text_width")? as i32;
     let (w, _, _, _) = gfx_state::FONTS.with(|fonts| fonts.borrow().measure_text(font_id, size, &text))?;
     Ok(Value::Int(w as i64))
+}
+
+fn u32_to_rgba_f32(c: u32) -> [f32; 4] {
+    [
+        ((c >> 16) & 0xFF) as f32 * (1.0 / 255.0),
+        ((c >> 8) & 0xFF) as f32 * (1.0 / 255.0),
+        (c & 0xFF) as f32 * (1.0 / 255.0),
+        ((c >> 24) & 0xFF) as f32 * (1.0 / 255.0),
+    ]
+}
+
+fn as_coord_f32(v: &Value, fn_name: &str) -> Result<f32, String> {
+    match v {
+        Value::Int(i) => Ok(*i as f32),
+        Value::Float(f) if f.is_finite() => Ok(*f as f32),
+        Value::Float(_) => Err(format!("gfx.{}() requires finite number", fn_name)),
+        other => Err(format!(
+            "gfx.{}() expects number, got '{}'",
+            fn_name,
+            other.type_name()
+        )),
+    }
+}
+
+fn extract_mat4_arg(v: &Value, ctx: &str) -> Result<crate::scene::geom::Mat4, String> {
+    match v {
+        Value::Mat4(m) => Ok(crate::scene::geom::Mat4::from_array(**m)),
+        Value::List(l) => {
+            let b = l.borrow();
+            if b.len() != 16 {
+                return Err(format!("{} expects Mat4 or 16-float list", ctx));
+            }
+            let mut cols = [0.0f32; 16];
+            for (i, item) in b.iter().enumerate() {
+                cols[i] = crate::modules::scene_util::expect_f32(item, ctx)?;
+            }
+            Ok(crate::scene::geom::Mat4::from_array(cols))
+        }
+        other => Err(format!(
+            "{} expects Mat4 or 16-float list, got '{}'",
+            ctx,
+            other.type_name()
+        )),
+    }
+}
+
+fn extract_texture_pixels(
+    val: &Value,
+    active_target: Option<&Value>,
+    ctx: &str,
+) -> Result<(i32, i32, Vec<u32>), String> {
+    match val {
+        Value::Image(_) | Value::Texture(_) => {
+            let im = crate::modules::image::extract_image(val, ctx)?;
+            Ok((im.width as i32, im.height as i32, im.to_argb_u32_vec()))
+        }
+        Value::Int(handle) => {
+            if let Some(Value::Int(tgt)) = active_target {
+                if tgt == handle {
+                    return Err(format!("{}: cannot use target surface as its own texture", ctx));
+                }
+            }
+            copy_handle_rgba(*handle)
+        }
+        other => Err(format!(
+            "{}: texture must be Image, Texture, or Surface handle, got '{}'",
+            ctx,
+            other.type_name()
+        )),
+    }
+}
+
+fn parse_shaded_vertex(v: &Value, fn_name: &str) -> Result<crate::raster::ScreenVertex, String> {
+    use crate::modules::scene_util::{expect_color_u32, expect_f32};
+    use crate::scene::geom::Vec3;
+
+    match v {
+        Value::List(l) => {
+            let b = l.borrow();
+            if b.len() < 2 || b.len() > 4 {
+                return Err(format!(
+                    "gfx.{}() vertex list expects [x, y, [color]] or [x, y, z, color]",
+                    fn_name
+                ));
+            }
+            let x = expect_f32(&b[0], fn_name)?;
+            let y = expect_f32(&b[1], fn_name)?;
+            let (z, color) = match b.len() {
+                2 => (0.0, [1.0, 1.0, 1.0, 1.0]),
+                3 => (0.0, u32_to_rgba_f32(expect_color_u32(&b[2], fn_name)?)),
+                4 => (
+                    expect_f32(&b[2], fn_name)?,
+                    u32_to_rgba_f32(expect_color_u32(&b[3], fn_name)?),
+                ),
+                _ => unreachable!(),
+            };
+            Ok(crate::raster::ScreenVertex {
+                x,
+                y,
+                z,
+                inv_w: 1.0,
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                uv: [0.0, 0.0],
+                color,
+            })
+        }
+        Value::Dict(d) => {
+            let m = d.borrow();
+            let x = expect_f32(
+                m.get("x").ok_or_else(|| format!("gfx.{}() vertex missing 'x'", fn_name))?,
+                fn_name,
+            )?;
+            let y = expect_f32(
+                m.get("y").ok_or_else(|| format!("gfx.{}() vertex missing 'y'", fn_name))?,
+                fn_name,
+            )?;
+            let z = match m.get("z") {
+                Some(zv) if !matches!(zv, Value::Unit) => expect_f32(zv, fn_name)?,
+                _ => 0.0,
+            };
+            let inv_w = match m.get("inv_w") {
+                Some(wv) if !matches!(wv, Value::Unit) => expect_f32(wv, fn_name)?,
+                _ => 1.0,
+            };
+            let color = match m.get("color") {
+                Some(cv) if !matches!(cv, Value::Unit) => {
+                    u32_to_rgba_f32(expect_color_u32(cv, fn_name)?)
+                }
+                _ => [1.0, 1.0, 1.0, 1.0],
+            };
+            let uv = match m.get("uv") {
+                Some(Value::Vec2(u, vv)) => [*u, *vv],
+                Some(Value::List(ul)) => {
+                    let ub = ul.borrow();
+                    if ub.len() != 2 {
+                        return Err(format!("gfx.{}() vertex uv expects [u, v]", fn_name));
+                    }
+                    [expect_f32(&ub[0], fn_name)?, expect_f32(&ub[1], fn_name)?]
+                }
+                Some(Value::Unit) | None => [0.0, 0.0],
+                _ => return Err(format!("gfx.{}() vertex uv must be vec2 or [u, v]", fn_name)),
+            };
+            Ok(crate::raster::ScreenVertex {
+                x,
+                y,
+                z,
+                inv_w,
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                uv,
+                color,
+            })
+        }
+        other => Err(format!(
+            "gfx.{}() vertex must be dict or list, got '{}'",
+            fn_name,
+            other.type_name()
+        )),
+    }
+}
+
+fn gfx_triangle(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() != 9 {
+        return Err("gfx.triangle() expects 9 arguments (x0, y0, x1, y1, x2, y2, r, g, b)".to_string());
+    }
+    let x0 = as_coord_f32(&args[0], "triangle")?;
+    let y0 = as_coord_f32(&args[1], "triangle")?;
+    let x1 = as_coord_f32(&args[2], "triangle")?;
+    let y1 = as_coord_f32(&args[3], "triangle")?;
+    let x2 = as_coord_f32(&args[4], "triangle")?;
+    let y2 = as_coord_f32(&args[5], "triangle")?;
+    let col = rgb(
+        as_int(&args[6], "triangle")?,
+        as_int(&args[7], "triangle")?,
+        as_int(&args[8], "triangle")?,
+    );
+    vm.check_timeout()?;
+    let mut stats = crate::raster::RasterStats::default();
+    with_active_target_mut(|buf, w, h, clip, is_offscreen, cam| {
+        let (sx0, sy0) = cam.world_to_screen(x0 as f64, y0 as f64, w, h);
+        let (sx1, sy1) = cam.world_to_screen(x1 as f64, y1 as f64, w, h);
+        let (sx2, sy2) = cam.world_to_screen(x2 as f64, y2 as f64, w, h);
+        let mk = |sx: f64, sy: f64| crate::raster::ScreenVertex {
+            x: sx as f32,
+            y: sy as f32,
+            z: 0.0,
+            inv_w: 1.0,
+            normal: crate::scene::geom::Vec3::new(0.0, 0.0, 1.0),
+            uv: [0.0, 0.0],
+            color: u32_to_rgba_f32(0xFF00_0000 | col),
+        };
+        let opts = crate::raster::RasterOptions {
+            lit: false,
+            cull_back: false,
+            depth_test: false,
+            preserve_dst_alpha: !is_offscreen,
+            ..Default::default()
+        };
+        crate::raster::rasterize_screen_triangle(
+            mk(sx0, sy0),
+            mk(sx1, sy1),
+            mk(sx2, sy2),
+            buf,
+            None,
+            w,
+            h,
+            clip,
+            &opts,
+            false,
+            &mut stats,
+            |px| {
+                vm.check_timeout()?;
+                vm.charge_work(((px / 16) as u64).max(1))
+            },
+        )
+    })?;
+    Ok(Value::Unit)
+}
+
+fn gfx_triangle_shaded(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    use crate::modules::scene_util::expect_color_u32;
+    if args.len() < 3 || args.len() > 4 {
+        return Err("gfx.triangle_shaded() expects (v0, v1, v2, [opts])".to_string());
+    }
+    let v0 = parse_shaded_vertex(&args[0], "triangle_shaded")?;
+    let v1 = parse_shaded_vertex(&args[1], "triangle_shaded")?;
+    let v2 = parse_shaded_vertex(&args[2], "triangle_shaded")?;
+
+    let mut target_owned: Option<Value> = None;
+    let mut use_depth = false;
+    let mut clear_depth = false;
+    let mut alpha_blend = true;
+    let mut wireframe = false;
+    let mut solid_fill = true;
+    let mut bilinear = false;
+    let mut wireframe_color = 0xFFFF_FFFFu32;
+    let mut tex_owned: Option<Value> = None;
+
+    if let Some(opt_arg) = args.get(3) {
+        if !matches!(opt_arg, Value::Unit) {
+            let Value::Dict(d) = opt_arg else {
+                return Err("gfx.triangle_shaded() opts must be a dict".to_string());
+            };
+            for (k, v) in d.borrow().iter() {
+                if matches!(v, Value::Unit) {
+                    continue;
+                }
+                match k.as_str() {
+                    "target" => target_owned = Some(v.clone()),
+                    "depth" => match v {
+                        Value::Bool(b) => use_depth = *b,
+                        _ => return Err("gfx.triangle_shaded() opts.depth must be bool".to_string()),
+                    },
+                    "clear_depth" => match v {
+                        Value::Bool(b) => clear_depth = *b,
+                        _ => return Err("gfx.triangle_shaded() opts.clear_depth must be bool".to_string()),
+                    },
+                    "alpha_blend" => match v {
+                        Value::Bool(b) => alpha_blend = *b,
+                        _ => return Err("gfx.triangle_shaded() opts.alpha_blend must be bool".to_string()),
+                    },
+                    "wireframe" => match v {
+                        Value::Bool(b) => wireframe = *b,
+                        _ => return Err("gfx.triangle_shaded() opts.wireframe must be bool".to_string()),
+                    },
+                    "solid" => match v {
+                        Value::Bool(b) => solid_fill = *b,
+                        _ => return Err("gfx.triangle_shaded() opts.solid must be bool".to_string()),
+                    },
+                    "bilinear" => match v {
+                        Value::Bool(b) => bilinear = *b,
+                        _ => return Err("gfx.triangle_shaded() opts.bilinear must be bool".to_string()),
+                    },
+                    "wireframe_color" => {
+                        wireframe_color = expect_color_u32(v, "gfx.triangle_shaded() wireframe_color")?;
+                    }
+                    "texture" => tex_owned = Some(v.clone()),
+                    other => return Err(format!("gfx.triangle_shaded(): unknown option '{}'", other)),
+                }
+            }
+        }
+    }
+    let tex_data = if let Some(ref tv) = tex_owned {
+        Some(extract_texture_pixels(tv, target_owned.as_ref(), "gfx.triangle_shaded()")?)
+    } else {
+        None
+    };
+    let tex_view = tex_data.as_ref().map(|(tw, th, pix)| crate::raster::TextureView {
+        width: *tw,
+        height: *th,
+        pixels: pix.as_slice(),
+        bilinear,
+    });
+
+    vm.check_timeout()?;
+    let need_depth = use_depth || clear_depth;
+    let mut stats = crate::raster::RasterStats::default();
+    with_target_pixels_mut(target_owned.as_ref(), need_depth, |buf, mut depth, w, h, clip, _b| {
+        if clear_depth {
+            if let Some(ref mut db) = depth {
+                db.clear();
+            }
+        }
+        let opts = crate::raster::RasterOptions {
+            lit: false,
+            cull_back: false,
+            depth_test: use_depth,
+            alpha_blend,
+            wireframe,
+            wireframe_color,
+            solid_fill,
+            texture: tex_view,
+            ..Default::default()
+        };
+        crate::raster::rasterize_screen_triangle(
+            v0,
+            v1,
+            v2,
+            buf,
+            depth,
+            w,
+            h,
+            clip,
+            &opts,
+            false,
+            &mut stats,
+            |px| {
+                vm.check_timeout()?;
+                vm.charge_work(((px / 16) as u64).max(1))
+            },
+        )
+    })?;
+    Ok(Value::Int(stats.pixels_drawn as i64))
+}
+
+fn gfx_draw_mesh(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    use crate::modules::mesh::{MeshOrModel, extract_mesh_or_model};
+    use crate::modules::scene_util::{expect_color_u32, expect_f32, expect_vec3};
+    use crate::scene::geom::Mat4;
+
+    if args.len() < 2 || args.len() > 3 {
+        return Err("gfx.draw_mesh() expects (mesh_or_model, mvp_mat4, [opts])".to_string());
+    }
+    let item = extract_mesh_or_model(&args[0], "gfx.draw_mesh()")?;
+    let mvp = extract_mat4_arg(&args[1], "gfx.draw_mesh()")?;
+
+    let mut target_owned: Option<Value> = None;
+    let mut tex_owned: Option<Value> = None;
+    let mut model_mat = Mat4::identity();
+    let mut base_color = [1.0f32, 1.0, 1.0, 1.0];
+    let mut light_dir = crate::scene::geom::Vec3::new(0.4, 0.8, 0.5).normalize();
+    let mut ambient = 0.25f32;
+    let mut lit = true;
+    let mut cull_back = true;
+    let mut depth_test = true;
+    let mut clear_depth = false;
+    let mut alpha_blend = false;
+    let mut wireframe = false;
+    let mut solid_fill = true;
+    let mut bilinear = false;
+    let mut wireframe_color = 0xFFFF_FFFFu32;
+
+    if let Some(opt_arg) = args.get(2) {
+        if !matches!(opt_arg, Value::Unit) {
+            let Value::Dict(d) = opt_arg else {
+                return Err("gfx.draw_mesh() opts must be a dict".to_string());
+            };
+            for (k, v) in d.borrow().iter() {
+                if matches!(v, Value::Unit) {
+                    continue;
+                }
+                match k.as_str() {
+                    "target" => target_owned = Some(v.clone()),
+                    "texture" => tex_owned = Some(v.clone()),
+                    "model" => model_mat = extract_mat4_arg(v, "gfx.draw_mesh() opts.model")?,
+                    "color" => match v {
+                        Value::Vec3(a) => base_color = [a[0], a[1], a[2], 1.0],
+                        _ => base_color = u32_to_rgba_f32(expect_color_u32(v, "gfx.draw_mesh() opts.color")?),
+                    },
+                    "light_dir" => {
+                        let ld = expect_vec3(v, "gfx.draw_mesh() opts.light_dir")?;
+                        if ld.len() > 1e-6 {
+                            light_dir = ld.normalize();
+                        }
+                    }
+                    "ambient" => {
+                        ambient = expect_f32(v, "gfx.draw_mesh() opts.ambient")?.clamp(0.0, 1.0);
+                    }
+                    "lit" => match v {
+                        Value::Bool(b) => lit = *b,
+                        _ => return Err("gfx.draw_mesh() opts.lit must be bool".to_string()),
+                    },
+                    "cull_back" => match v {
+                        Value::Bool(b) => cull_back = *b,
+                        _ => return Err("gfx.draw_mesh() opts.cull_back must be bool".to_string()),
+                    },
+                    "depth" => match v {
+                        Value::Bool(b) => depth_test = *b,
+                        _ => return Err("gfx.draw_mesh() opts.depth must be bool".to_string()),
+                    },
+                    "clear_depth" => match v {
+                        Value::Bool(b) => clear_depth = *b,
+                        _ => return Err("gfx.draw_mesh() opts.clear_depth must be bool".to_string()),
+                    },
+                    "alpha_blend" => match v {
+                        Value::Bool(b) => alpha_blend = *b,
+                        _ => return Err("gfx.draw_mesh() opts.alpha_blend must be bool".to_string()),
+                    },
+                    "wireframe" => match v {
+                        Value::Bool(b) => wireframe = *b,
+                        _ => return Err("gfx.draw_mesh() opts.wireframe must be bool".to_string()),
+                    },
+                    "solid" => match v {
+                        Value::Bool(b) => solid_fill = *b,
+                        _ => return Err("gfx.draw_mesh() opts.solid must be bool".to_string()),
+                    },
+                    "bilinear" => match v {
+                        Value::Bool(b) => bilinear = *b,
+                        _ => return Err("gfx.draw_mesh() opts.bilinear must be bool".to_string()),
+                    },
+                    "wireframe_color" => {
+                        wireframe_color = expect_color_u32(v, "gfx.draw_mesh() opts.wireframe_color")?;
+                    }
+                    other => return Err(format!("gfx.draw_mesh(): unknown option '{}'", other)),
+                }
+            }
+        }
+    }
+
+    let tex_data = if let Some(ref tv) = tex_owned {
+        Some(extract_texture_pixels(tv, target_owned.as_ref(), "gfx.draw_mesh()")?)
+    } else {
+        None
+    };
+    let tex_view = tex_data.as_ref().map(|(tw, th, pix)| crate::raster::TextureView {
+        width: *tw,
+        height: *th,
+        pixels: pix.as_slice(),
+        bilinear,
+    });
+
+    vm.check_timeout()?;
+    let need_depth = depth_test || clear_depth;
+    let mut stats = crate::raster::RasterStats::default();
+    with_target_pixels_mut(target_owned.as_ref(), need_depth, |buf, mut depth, w, h, clip, _b| {
+        if clear_depth {
+            if let Some(ref mut db) = depth {
+                db.clear();
+            }
+        }
+        let opts = crate::raster::RasterOptions {
+            model_mat,
+            mvp,
+            base_color,
+            light_dir,
+            ambient,
+            lit,
+            cull_back,
+            depth_test,
+            alpha_blend,
+            alpha_cutoff: None,
+            wireframe,
+            wireframe_color,
+            solid_fill,
+            preserve_dst_alpha: false,
+            texture: tex_view,
+        };
+        match &item {
+            MeshOrModel::Mesh(m) => crate::raster::rasterize_mesh_data(
+                m,
+                &[],
+                buf,
+                depth,
+                w,
+                h,
+                clip,
+                &opts,
+                &mut stats,
+                |px| {
+                    vm.check_timeout()?;
+                    vm.charge_work(((px / 16) as u64).max(1))
+                },
+            ),
+            MeshOrModel::Model(mdl) => crate::raster::rasterize_model(
+                mdl,
+                mvp,
+                model_mat,
+                buf,
+                depth,
+                w,
+                h,
+                clip,
+                &opts,
+                &mut stats,
+                |px| {
+                    vm.check_timeout()?;
+                    vm.charge_work(((px / 16) as u64).max(1))
+                },
+            ),
+        }
+    })?;
+
+    vm.charge_alloc(128)?;
+    let mut res = crate::value::new_dict_with_capacity(5);
+    res.insert("triangles_in".to_string(), Value::Int(stats.triangles_in as i64));
+    res.insert("triangles_clipped".to_string(), Value::Int(stats.triangles_clipped as i64));
+    res.insert("triangles_culled".to_string(), Value::Int(stats.triangles_culled as i64));
+    res.insert("pixels_drawn".to_string(), Value::Int(stats.pixels_drawn as i64));
+    res.insert("pixels_occluded".to_string(), Value::Int(stats.pixels_occluded as i64));
+    Ok(Value::dict(res))
+}
+
+fn gfx_clear_depth(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    if args.len() > 1 {
+        return Err("gfx.clear_depth() expects 0 or 1 argument ([target])".to_string());
+    }
+    let target = args.first().filter(|v| !matches!(v, Value::Unit));
+    with_target_pixels_mut(target, true, |_buf, depth, _w, _h, _clip, _b| {
+        if let Some(db) = depth {
+            db.clear();
+        }
+        Ok(())
+    })?;
+    Ok(Value::Unit)
 }
 
 #[cfg(test)]

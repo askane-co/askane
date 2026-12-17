@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -211,6 +211,91 @@ pub(crate) fn check_safe_write_target(
     Ok(())
 }
 
+pub(crate) fn open_verified_read(
+    vm: &VM,
+    resolved_path: &std::path::Path,
+    raw_input: &str,
+    ctx: &str,
+) -> Result<File, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    crate::platform::os_fs::open_options_no_reparse(&mut opts);
+    let file = opts
+        .open(resolved_path)
+        .map_err(|e| format!("{}('{}'): {}", ctx, raw_input, e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}('{}'): {}", ctx, raw_input, e))?;
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(format!("Refusing to follow symlink '{}'", raw_input));
+    }
+    if !meta.is_file() {
+        return Err("Only regular files can be read".to_string());
+    }
+    if vm.is_sandboxed() {
+        let final_path = crate::platform::os_fs::final_path_of_file(&file)
+            .map_err(|e| format!("{}('{}'): {}", ctx, raw_input, e))?;
+        vm.verify_final_disk_path_allowed(&final_path, false, raw_input)?;
+    }
+    Ok(file)
+}
+
+pub(crate) fn open_verified_write(
+    vm: &VM,
+    resolved_path: &std::path::Path,
+    raw_input: &str,
+    append: bool,
+    ctx: &str,
+) -> Result<(File, u64), String> {
+    check_safe_write_target(vm, resolved_path, raw_input)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if append {
+        opts.append(true);
+    }
+    crate::platform::os_fs::open_options_no_reparse(&mut opts);
+    let file = opts
+        .open(resolved_path)
+        .map_err(|e| format!("{}('{}'): {}", ctx, raw_input, e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}('{}'): {}", ctx, raw_input, e))?;
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(format!("Refusing to overwrite symlink '{}'", raw_input));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "{}('{}'): target is not a regular file",
+            ctx, raw_input
+        ));
+    }
+    if vm.is_sandboxed() {
+        let final_path = crate::platform::os_fs::final_path_of_file(&file)
+            .map_err(|e| format!("{}('{}'): {}", ctx, raw_input, e))?;
+        vm.verify_final_disk_path_allowed(&final_path, true, raw_input)?;
+        check_safe_write_target(vm, &final_path, raw_input)?;
+    }
+    let existing_len = meta.len();
+    if !append && existing_len > 0 {
+        file.set_len(0)
+            .map_err(|e| format!("{}('{}'): {}", ctx, raw_input, e))?;
+    }
+    Ok((file, if append { existing_len } else { 0 }))
+}
+
+pub(crate) fn verify_dir_handle_inside_sandbox(
+    vm: &VM,
+    dir: &std::path::Path,
+    is_write: bool,
+    raw_input: &str,
+) -> Result<(), String> {
+    let final_dir = crate::platform::os_fs::verify_directory_no_reparse(dir)?;
+    if vm.is_sandboxed() {
+        vm.verify_final_disk_path_allowed(&final_dir, is_write, raw_input)?;
+    }
+    Ok(())
+}
+
 fn fs_read(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     if args.len() != 1 {
         return Err("fs.read() expects 1 argument (path)".to_string());
@@ -232,15 +317,23 @@ fn fs_read(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         }
         crate::bundle::VfsRead::DiskPath(p) => p,
     };
-    if let Ok(meta) = fs::metadata(&path_buf) {
-        if meta.len() <= MAX_FS_BYTES as u64 {
-            let size = meta.len() as usize;
-            vm.charge_io(size)?;
-            vm.charge_alloc(size)?;
-        }
-    }
-    let content = crate::read_text_limited(&path_buf, MAX_FS_BYTES)
+    let file = open_verified_read(vm, &path_buf, path, "fs.read")?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("fs.read('{}'): {}", path, e))?;
+    if meta.len() > MAX_FS_BYTES as u64 {
+        return Err(format!("File '{}' exceeds {} byte limit", path, MAX_FS_BYTES));
+    }
+    let expected = meta.len() as usize;
+    vm.charge_io(expected)?;
+    vm.charge_alloc(expected)?;
+    let mut content = String::new();
+    file.take(MAX_FS_BYTES as u64 + 1)
+        .read_to_string(&mut content)
+        .map_err(|e| format!("fs.read('{}'): {}", path, e))?;
+    if content.len() > MAX_FS_BYTES {
+        return Err(format!("File '{}' exceeds {} byte limit", path, MAX_FS_BYTES));
+    }
     Ok(Value::from_str(content))
 }
 
@@ -254,9 +347,10 @@ fn fs_write(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("fs.write() exceeds 32 MiB limit".to_string());
     }
     let path_buf = vm.resolve_write_path(path)?;
-    check_safe_write_target(vm, &path_buf, path)?;
+    let (mut file, _) = open_verified_write(vm, &path_buf, path, false, "fs.write")?;
     vm.charge_io(content.len())?;
-    fs::write(&path_buf, content).map_err(|e| format!("fs.write('{}'): {}", path, e))?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("fs.write('{}'): {}", path, e))?;
     Ok(Value::Unit)
 }
 
@@ -270,18 +364,11 @@ fn fs_append(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("fs.append() exceeds 32 MiB limit".to_string());
     }
     let path_buf = vm.resolve_write_path(path)?;
-    check_safe_write_target(vm, &path_buf, path)?;
-    if let Ok(meta) = fs::metadata(&path_buf) {
-        if meta.len().saturating_add(content.len() as u64) > MAX_FS_BYTES as u64 {
-            return Err("fs.append() target file exceeds 32 MiB limit".to_string());
-        }
+    let (mut file, existing_len) = open_verified_write(vm, &path_buf, path, true, "fs.append")?;
+    if existing_len.saturating_add(content.len() as u64) > MAX_FS_BYTES as u64 {
+        return Err("fs.append() target file exceeds 32 MiB limit".to_string());
     }
     vm.charge_io(content.len())?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path_buf)
-        .map_err(|e| format!("fs.append('{}'): {}", path, e))?;
     file.write_all(content.as_bytes())
         .map_err(|e| format!("fs.append('{}'): {}", path, e))?;
     Ok(Value::Unit)
@@ -331,7 +418,7 @@ fn fs_list_dir(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             vm.charge_alloc(s.len().saturating_add(std::mem::size_of::<Value>()))?;
             names.push(Value::from_str(s));
         }
-        return Ok(Value::List(Rc::new(RefCell::new(names))));
+        return Ok(Value::list(names));
     }
     let mut names = Vec::new();
     let mut seen_lower = std::collections::HashSet::new();
@@ -362,7 +449,7 @@ fn fs_list_dir(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
                     }
                 }
             }
-            return Ok(Value::List(Rc::new(RefCell::new(names))));
+            return Ok(Value::list(names));
         }
     }
     if vm.has_mounted_pak() && vm.pak_is_dir(path) {
@@ -370,7 +457,7 @@ fn fs_list_dir(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             vm.charge_alloc(s.len().saturating_add(std::mem::size_of::<Value>()))?;
             names.push(Value::from_str(s));
         }
-        return Ok(Value::List(Rc::new(RefCell::new(names))));
+        return Ok(Value::list(names));
     }
     let path_buf = vm.resolve_read_path(path)?;
     let entries = fs::read_dir(&path_buf).map_err(|e| format!("fs.list_dir('{}'): {}", path, e))?;
@@ -390,7 +477,7 @@ fn fs_list_dir(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         vm.charge_alloc(s.len().saturating_add(std::mem::size_of::<Value>()))?;
         names.push(Value::from_str(s));
     }
-    Ok(Value::List(Rc::new(RefCell::new(names))))
+    Ok(Value::list(names))
 }
 
 fn fs_mkdir(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -446,14 +533,10 @@ fn fs_read_bytes(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         }
         crate::bundle::VfsRead::DiskPath(p) => p,
     };
-    let file =
-        fs::File::open(&path_buf).map_err(|e| format!("fs.read_bytes('{}'): {}", path, e))?;
+    let file = open_verified_read(vm, &path_buf, path, "fs.read_bytes")?;
     let meta = file
         .metadata()
         .map_err(|e| format!("fs.read_bytes('{}'): {}", path, e))?;
-    if !meta.is_file() {
-        return Err("Only regular files can be read".to_string());
-    }
     if meta.len() > MAX_FS_BYTES as u64 {
         return Err(format!(
             "File '{}' exceeds {} byte limit",
@@ -486,9 +569,9 @@ fn fs_write_bytes(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("fs.write_bytes() exceeds 32 MiB limit".to_string());
     }
     let path_buf = vm.resolve_write_path(path)?;
-    check_not_symlink(vm, &path_buf, path)?;
+    let (mut file, _) = open_verified_write(vm, &path_buf, path, false, "fs.write_bytes")?;
     vm.charge_io(bytes.len())?;
-    fs::write(&path_buf, bytes.as_ref())
+    file.write_all(bytes.as_ref())
         .map_err(|e| format!("fs.write_bytes('{}'): {}", path, e))?;
     Ok(Value::Unit)
 }
@@ -500,22 +583,24 @@ fn fs_copy(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let src = expect_str(&args[0], "copy")?;
     let dst = expect_str(&args[1], "copy")?;
     let src_buf = vm.resolve_read_path(src)?;
-    let meta =
-        fs::metadata(&src_buf).map_err(|e| format!("fs.copy('{}', '{}'): {}", src, dst, e))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "fs.copy('{}'): only regular files can be copied",
-            src
-        ));
-    }
+    let mut src_file = open_verified_read(vm, &src_buf, src, "fs.copy")?;
+    let meta = src_file
+        .metadata()
+        .map_err(|e| format!("fs.copy('{}', '{}'): {}", src, dst, e))?;
     if meta.len() > MAX_FS_BYTES as u64 {
         return Err("fs.copy() exceeds 32 MiB limit".to_string());
     }
     let dst_buf = vm.resolve_write_path(dst)?;
-    check_not_symlink(vm, &dst_buf, dst)?;
+    let (mut dst_file, _) = open_verified_write(vm, &dst_buf, dst, false, "fs.copy")?;
     vm.charge_io(meta.len() as usize)?;
-    let bytes = fs::copy(&src_buf, &dst_buf)
+    let bytes = std::io::copy(
+        &mut std::io::Read::by_ref(&mut src_file).take(MAX_FS_BYTES as u64 + 1),
+        &mut dst_file,
+    )
         .map_err(|e| format!("fs.copy('{}', '{}'): {}", src, dst, e))?;
+    if bytes > MAX_FS_BYTES as u64 {
+        return Err("fs.copy() exceeds 32 MiB limit".to_string());
+    }
     Ok(Value::Int(bytes as i64))
 }
 
@@ -571,6 +656,7 @@ fn collect_glob(
     }
     vm.check_timeout()?;
     vm.charge_work(1)?;
+    verify_dir_handle_inside_sandbox(vm, dir, false, &strip_verbatim(dir))?;
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return Ok(()),
@@ -633,14 +719,14 @@ fn fs_glob(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
                 out.push(Value::from_str(name));
             }
         }
-        return Ok(Value::List(Rc::new(RefCell::new(out))));
+        return Ok(Value::list(out));
     }
     let base_dir = vm.sandbox_root().clone();
     let root_path = vm.resolve_read_path_from(&base_dir, ".")?;
     let root = fs::canonicalize(&root_path).unwrap_or(root_path);
     let mut out = Vec::new();
     collect_glob(vm, &root, &root, pattern, &mut out, 0)?;
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -684,7 +770,7 @@ fn make_handle_def(name: &str, methods_spec: &[(&'static str, NativeFnPtr)]) -> 
         field_names,
         field_index,
         field_defaults: vec![None],
-        methods,
+        methods: methods.into_inner(),
     })
 }
 
@@ -817,17 +903,11 @@ fn fs_read_lines(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
                 vm.charge_alloc(line.len().saturating_add(std::mem::size_of::<Value>()))?;
                 lines.push(Value::from_str(line));
             }
-            return Ok(Value::List(Rc::new(RefCell::new(lines))));
+            return Ok(Value::list(lines));
         }
         crate::bundle::VfsRead::DiskPath(p) => p,
     };
-    let file = File::open(&path_buf).map_err(|e| format!("fs.read_lines('{}'): {}", path, e))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("fs.read_lines('{}'): {}", path, e))?;
-    if !meta.is_file() {
-        return Err("Only regular files can be read".to_string());
-    }
+    let file = open_verified_read(vm, &path_buf, path, "fs.read_lines")?;
     let mut reader = BufReader::new(file);
     let mut lines = Vec::new();
     let mut total_read = 0usize;
@@ -846,7 +926,7 @@ fn fs_read_lines(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         vm.charge_alloc(line.len().saturating_add(std::mem::size_of::<Value>()))?;
         lines.push(Value::from_str(line));
     }
-    Ok(Value::List(Rc::new(RefCell::new(lines))))
+    Ok(Value::list(lines))
 }
 
 fn fs_write_lines(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -877,7 +957,7 @@ fn fs_write_lines(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         }
     }
     vm.charge_io(total_bytes)?;
-    let file = File::create(&path_buf).map_err(|e| format!("fs.write_lines('{}'): {}", path, e))?;
+    let (file, _) = open_verified_write(vm, &path_buf, path, false, "fs.write_lines")?;
     let mut writer = BufWriter::new(file);
     for (idx, item) in items.iter().enumerate() {
         if (idx & 255) == 0 {
@@ -902,13 +982,7 @@ fn fs_open_lines(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     }
     let path = expect_str(&args[0], "open_lines")?;
     let path_buf = vm.resolve_read_path(path)?;
-    let file = File::open(&path_buf).map_err(|e| format!("fs.open_lines('{}'): {}", path, e))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("fs.open_lines('{}'): {}", path, e))?;
-    if !meta.is_file() {
-        return Err("Only regular files can be opened for line streaming".to_string());
-    }
+    let file = open_verified_read(vm, &path_buf, path, "fs.open_lines")?;
     let (id, def) = FS_STREAMS.with(|reg| {
         let mut reg = reg.borrow_mut();
         let mut id = next_secure_handle_id(&mut reg.next_id);
@@ -993,23 +1067,11 @@ fn fs_open_writer(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         false
     };
     let path_buf = vm.resolve_write_path(path)?;
-    check_safe_write_target(vm, &path_buf, path)?;
-    let initial_bytes = if append {
-        fs::metadata(&path_buf)
-            .map(|m| m.len() as usize)
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let (file, existing_len) = open_verified_write(vm, &path_buf, path, append, "fs.write_stream")?;
+    let initial_bytes = existing_len as usize;
     if initial_bytes > MAX_FS_BYTES {
         return Err("fs.write_stream() target file exceeds 32 MiB limit".to_string());
     }
-    let file = if append {
-        OpenOptions::new().create(true).append(true).open(&path_buf)
-    } else {
-        File::create(&path_buf)
-    }
-    .map_err(|e| format!("fs.write_stream('{}'): {}", path, e))?;
 
     let (id, def) = FS_STREAMS.with(|reg| {
         let mut reg = reg.borrow_mut();
@@ -1196,6 +1258,7 @@ fn walk_collect(
     }
     vm.check_timeout()?;
     vm.charge_work(1)?;
+    verify_dir_handle_inside_sandbox(vm, dir, false, &strip_verbatim(dir))?;
     let rd = fs::read_dir(dir).map_err(|e| format!("fs.walk('{}'): {}", dir.display(), e))?;
     let mut children: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
     children.sort();
@@ -1289,7 +1352,7 @@ fn fs_walk(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     }
     let mut out = Vec::new();
     walk_collect(vm, &dir_buf, &dir_buf, &mut out, 0, max_depth, max_entries)?;
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn copy_dir_inner(
@@ -1311,6 +1374,7 @@ fn copy_dir_inner(
     vm.charge_work(1)?;
     let raw_src_dir = strip_verbatim(src).into_owned();
     vm.resolve_read_path(&raw_src_dir)?;
+    verify_dir_handle_inside_sandbox(vm, src, false, &raw_src_dir)?;
     let raw_dst_dir = strip_verbatim(dst).into_owned();
     let safe_dst = vm.resolve_write_path(&raw_dst_dir)?;
     if let Ok(meta) = fs::symlink_metadata(&safe_dst) {
@@ -1322,6 +1386,7 @@ fn copy_dir_inner(
         }
     }
     fs::create_dir_all(&safe_dst).map_err(|e| format!("fs.copy_dir(): {}", e))?;
+    verify_dir_handle_inside_sandbox(vm, &safe_dst, true, &raw_dst_dir)?;
     let rd = fs::read_dir(src).map_err(|e| format!("fs.copy_dir(): {}", e))?;
     let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
@@ -1370,9 +1435,13 @@ fn copy_dir_inner(
             }
             let raw_t = strip_verbatim(&target).into_owned();
             let safe_target = vm.resolve_write_path(&raw_t)?;
-            check_safe_write_target(vm, &safe_target, &raw_t)?;
             vm.charge_io(len)?;
-            fs::copy(&entry_path, &safe_target)
+            let mut src_f = open_verified_read(vm, &entry_path, &raw_entry, "fs.copy_dir")?;
+            let (mut dst_f, _) = open_verified_write(vm, &safe_target, &raw_t, false, "fs.copy_dir")?;
+            std::io::copy(
+                &mut std::io::Read::by_ref(&mut src_f).take(MAX_FS_BYTES as u64 + 1),
+                &mut dst_f,
+            )
                 .map_err(|e| format!("fs.copy_dir('{}'): {}", raw_t, e))?;
         }
     }
@@ -1435,6 +1504,7 @@ fn remove_dir_no_symlink(vm: &mut VM, dir: &std::path::Path, depth: usize) -> Re
     vm.charge_work(1)?;
     let raw_dir = strip_verbatim(dir).into_owned();
     vm.resolve_write_path(&raw_dir)?;
+    verify_dir_handle_inside_sandbox(vm, dir, true, &raw_dir)?;
     let meta = fs::symlink_metadata(dir).map_err(|e| format!("fs.remove_dir(): {}", e))?;
     if is_symlink_or_reparse_point(&meta) {
         return Err(format!(

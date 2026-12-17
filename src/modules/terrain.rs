@@ -379,12 +379,12 @@ fn terrain_splat_weights(_vm: &mut VM, args: &[Value]) -> Result<Value, String> 
     let u = expect_f32(&args[1], "terrain.splat_weights() u")?;
     let v = expect_f32(&args[2], "terrain.splat_weights() v")?;
     let w = sm.weights_at(u, v);
-    Ok(Value::List(Rc::new(RefCell::new(vec![
+    Ok(Value::list(vec![
         Value::Float(w[0] as f64),
         Value::Float(w[1] as f64),
         Value::Float(w[2] as f64),
         Value::Float(w[3] as f64),
-    ]))))
+    ]))
 }
 
 fn terrain_mode7_draw(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {

@@ -144,12 +144,12 @@ fn cubemap_sample(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         )
     };
     let rgba = cm.sample_dir(dir);
-    Ok(Value::List(Rc::new(RefCell::new(vec![
+    Ok(Value::list(vec![
         Value::Float(rgba[0] as f64),
         Value::Float(rgba[1] as f64),
         Value::Float(rgba[2] as f64),
         Value::Float(rgba[3] as f64),
-    ]))))
+    ]))
 }
 
 fn cubemap_size(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {

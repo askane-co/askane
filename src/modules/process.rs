@@ -16,8 +16,12 @@ mod proc_job {
 
     type Handle = *mut c_void;
 
+    const JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS: i32 = 4;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+    const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: u32 = 0x0000_0400;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_SAFE_UI_LIMITS: u32 = 0x0000_00BE;
     pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
     const THREAD_SUSPEND_RESUME: u32 = 0x0002;
@@ -68,6 +72,11 @@ mod proc_job {
         job_memory_limit: usize,
         peak_process_memory_used: usize,
         peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    struct BasicUiRestrictions {
+        ui_restrictions_class: u32,
     }
 
     #[link(name = "kernel32")]
@@ -136,14 +145,19 @@ mod proc_job {
     }
 
     impl ProcessJob {
-        pub fn assign(child: &Child) -> Result<Self, String> {
+        pub fn assign(child: &Child, sandboxed: bool) -> Result<Self, String> {
             let handle = unsafe { CreateJobObjectW(null(), null()) };
             if handle.is_null() {
                 return Err("CreateJobObjectW failed".to_string());
             }
             let job = Self { handle };
             let mut info = ExtendedLimitInformation::default();
-            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.basic_limit_information.limit_flags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+            if sandboxed {
+                info.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                info.basic_limit_information.active_process_limit = 32;
+            }
             let set_ok = unsafe {
                 SetInformationJobObject(
                     job.handle,
@@ -158,6 +172,19 @@ mod proc_job {
             let proc_handle = child.as_raw_handle() as Handle;
             if unsafe { AssignProcessToJobObject(job.handle, proc_handle) } == 0 {
                 return Err("AssignProcessToJobObject failed".to_string());
+            }
+            if sandboxed {
+                let ui = BasicUiRestrictions {
+                    ui_restrictions_class: JOB_OBJECT_SAFE_UI_LIMITS,
+                };
+                let _ = unsafe {
+                    SetInformationJobObject(
+                        job.handle,
+                        JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS,
+                        (&ui as *const BasicUiRestrictions).cast::<c_void>(),
+                        std::mem::size_of::<BasicUiRestrictions>() as u32,
+                    )
+                };
             }
             Ok(job)
         }
@@ -194,7 +221,7 @@ mod proc_job {
     }
 
     impl ProcessJob {
-        pub fn assign(child: &Child) -> Result<Self, String> {
+        pub fn assign(child: &Child, _sandboxed: bool) -> Result<Self, String> {
             let pgid = i32::try_from(child.id())
                 .map_err(|_| "process.run(): child pid overflow".to_string())?;
             Ok(Self { pgid, active: true })
@@ -224,7 +251,7 @@ mod proc_job {
     pub struct ProcessJob;
 
     impl ProcessJob {
-        pub fn assign(_child: &Child) -> Result<Self, String> {
+        pub fn assign(_child: &Child, _sandboxed: bool) -> Result<Self, String> {
             Ok(Self)
         }
 
@@ -329,6 +356,7 @@ fn proc_run(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let mut extra_env: Vec<(String, String)> = Vec::new();
     let mut cwd_path: Option<std::path::PathBuf> = None;
     let mut opt_timeout_ms: Option<u64> = None;
+    let mut isolate = false;
 
     if let Some(opts_val) = args.get(2) {
         if !matches!(opts_val, Value::Unit) {
@@ -381,6 +409,14 @@ fn proc_run(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
                     opt_timeout_ms = Some(*ms as u64);
                 }
             }
+            if let Some(iv) = map.get("isolate") {
+                if !matches!(iv, Value::Unit) {
+                    let Value::Bool(b) = iv else {
+                        return Err("process.run() opts.isolate must be a bool".to_string());
+                    };
+                    isolate = *b;
+                }
+            }
             if let Some(ev) = map.get("env") {
                 if !matches!(ev, Value::Unit) {
                     let Value::Dict(ed) = ev else {
@@ -430,6 +466,49 @@ fn proc_run(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let program = resolve_windows_command(vm, cmd)?;
     #[cfg(not(windows))]
     let program = cmd;
+
+    #[cfg(windows)]
+    if isolate {
+        use std::ffi::OsString;
+        let mut env_pairs: Vec<(String, String)> = Vec::new();
+        for key in ["SystemRoot", "SYSTEMDRIVE", "windir", "PATH", "PATHEXT"] {
+            if let Some(val) = std::env::var_os(key) {
+                env_pairs.push((key.to_string(), val.to_string_lossy().into_owned()));
+            }
+        }
+        for (k, v) in &extra_env {
+            env_pairs.push((k.clone(), v.clone()));
+        }
+        let os_args: Vec<OsString> = cmd_args.iter().map(OsString::from).collect();
+        let (code, stdout, stderr) = crate::platform::os_sandbox::spawn_low_integrity_captured(
+            vm,
+            &program,
+            &os_args,
+            cwd_path.as_deref(),
+            &env_pairs,
+            stdin_bytes,
+            opt_timeout_ms,
+            MAX_OUT,
+        )?;
+        let stdout_bytes = &stdout[..stdout.len().min(MAX_OUT)];
+        let stderr_bytes = &stderr[..stderr.len().min(MAX_OUT)];
+        let total_out = stdout_bytes.len().saturating_add(stderr_bytes.len());
+        vm.charge_io(total_out)?;
+        vm.charge_alloc(total_out)?;
+        let mut res = new_dict_with_capacity(3);
+        res.insert("code".to_string(), Value::Int(code as i64));
+        res.insert(
+            "stdout".to_string(),
+            Value::from_str(String::from_utf8_lossy(stdout_bytes).into_owned()),
+        );
+        res.insert(
+            "stderr".to_string(),
+            Value::from_str(String::from_utf8_lossy(stderr_bytes).into_owned()),
+        );
+        return Ok(Value::dict(res));
+    }
+
+    let sandboxed = vm.is_sandboxed();
     let mut command = Command::new(&program);
     command
         .args(&cmd_args)
@@ -465,11 +544,46 @@ fn proc_run(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+        if sandboxed || isolate {
+            unsafe {
+                command.pre_exec(|| {
+                    #[cfg(target_os = "linux")]
+                    {
+                        unsafe extern "C" {
+                            fn prctl(
+                                option: i32,
+                                arg2: usize,
+                                arg3: usize,
+                                arg4: usize,
+                                arg5: usize,
+                            ) -> i32;
+                        }
+                        if prctl(38, 1, 0, 0, 0) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    #[repr(C)]
+                    struct Rlimit {
+                        rlim_cur: u64,
+                        rlim_max: u64,
+                    }
+                    unsafe extern "C" {
+                        fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+                    }
+                    let zero = Rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    let _ = setrlimit(4, &zero);
+                    Ok(())
+                });
+            }
+        }
     }
     let mut child = command
         .spawn()
         .map_err(|e| format!("process.run('{}'): {}", cmd, e))?;
-    let mut job = match proc_job::ProcessJob::assign(&child) {
+    let mut job = match proc_job::ProcessJob::assign(&child, sandboxed) {
         Ok(job) => job,
         Err(e) => {
             let _ = child.kill();

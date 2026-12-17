@@ -25,6 +25,8 @@ mod font_atlas;
 mod font_bitmap;
 #[forbid(unsafe_code)]
 mod font_bmfont;
+#[forbid(unsafe_code)]
+mod font_ttf;
 mod gui;
 #[forbid(unsafe_code)]
 #[forbid(unsafe_code)]
@@ -39,6 +41,8 @@ mod modules;
 #[forbid(unsafe_code)]
 mod parser;
 mod platform;
+#[forbid(unsafe_code)]
+mod raster;
 #[forbid(unsafe_code)]
 mod registry;
 #[forbid(unsafe_code)]
@@ -62,7 +66,7 @@ use parser::Parser;
 use value::Value;
 use vm::{Permissions, VM};
 
-const VERSION: &str = "0.20.1";
+const VERSION: &str = "0.21.0";
 pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn read_text_limited(path: &std::path::Path, limit: usize) -> Result<String, String> {
@@ -2014,6 +2018,7 @@ fn print_help() {
         "  --timeout=MS                        Override sandbox timeout in ms (default 30000)"
     );
     println!("  --no-color                          Disable colored diagnostic output");
+    println!("  --os-sandbox                        Run script under OS isolation (Win Low Integrity / Linux no_new_privs)");
     println!(
         "  --unsafe                            Allow unrestricted files, network, env and process access"
     );
@@ -2074,6 +2079,10 @@ fn run_doctor() -> Result<(), String> {
         "[ok] Platform  : {} / {}",
         env::consts::OS,
         env::consts::ARCH
+    );
+    println!(
+        "[ok] Integrity : {}",
+        platform::os_sandbox::current_integrity_level()
     );
 
     #[cfg(windows)]
@@ -3450,6 +3459,8 @@ enum CliParseOutcome {
         update_snapshots: bool,
         no_color: bool,
         no_cache: bool,
+        os_sandbox: bool,
+        os_sandbox_child: bool,
         test_filter: Option<String>,
         eval_code: Option<String>,
         perms: Permissions,
@@ -3469,6 +3480,8 @@ fn parse_run_args(args: &[String]) -> Result<CliParseOutcome, String> {
     let mut update_snapshots = false;
     let mut no_color = false;
     let mut no_cache = false;
+    let mut os_sandbox = false;
+    let mut os_sandbox_child = false;
     let mut test_filter: Option<String> = None;
     let mut eval_code: Option<String> = None;
     let mut perms = Permissions::sandboxed();
@@ -3509,6 +3522,10 @@ fn parse_run_args(args: &[String]) -> Result<CliParseOutcome, String> {
             no_color = true;
         } else if arg == "--no-cache" {
             no_cache = true;
+        } else if arg == "--os-sandbox" {
+            os_sandbox = true;
+        } else if arg == "--os-sandbox-child" {
+            os_sandbox_child = true;
         } else if arg == "--filter" {
             i += 1;
             let Some(val) = args.get(i) else {
@@ -3627,6 +3644,10 @@ fn parse_run_args(args: &[String]) -> Result<CliParseOutcome, String> {
         i += 1;
     }
 
+    if (os_sandbox || os_sandbox_child) && perms.allow_all {
+        return Err("--os-sandbox cannot be combined with --unsafe".to_string());
+    }
+
     Ok(CliParseOutcome::Run {
         dump_bytecode,
         profile,
@@ -3634,6 +3655,8 @@ fn parse_run_args(args: &[String]) -> Result<CliParseOutcome, String> {
         update_snapshots,
         no_color,
         no_cache,
+        os_sandbox,
+        os_sandbox_child,
         test_filter,
         eval_code,
         perms,
@@ -4266,6 +4289,8 @@ fn main() {
         update_snapshots,
         no_color,
         no_cache,
+        os_sandbox,
+        os_sandbox_child,
         test_filter,
         eval_code,
         mut perms,
@@ -4284,6 +4309,8 @@ fn main() {
             update_snapshots,
             no_color,
             no_cache,
+            os_sandbox,
+            os_sandbox_child,
             test_filter,
             eval_code,
             perms,
@@ -4300,6 +4327,8 @@ fn main() {
             update_snapshots,
             no_color,
             no_cache,
+            os_sandbox,
+            os_sandbox_child,
             test_filter,
             eval_code,
             perms,
@@ -4315,6 +4344,50 @@ fn main() {
             process::exit(1);
         }
     };
+
+    if os_sandbox && !os_sandbox_child {
+        #[cfg(windows)]
+        {
+            let exe = match env::current_exe() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("--os-sandbox failed to resolve current executable: {}", e);
+                    process::exit(1);
+                }
+            };
+            let mut child_args: Vec<std::ffi::OsString> = Vec::with_capacity(args.len());
+            let mut after_dash = false;
+            for a in &args[1..] {
+                if !after_dash && a == "--" {
+                    after_dash = true;
+                    child_args.push(std::ffi::OsString::from(a));
+                    continue;
+                }
+                if !after_dash && a == "--os-sandbox" {
+                    child_args.push(std::ffi::OsString::from("--os-sandbox-child"));
+                } else {
+                    child_args.push(std::ffi::OsString::from(a));
+                }
+            }
+            match platform::os_sandbox::run_sandboxed_cli_child(&exe, &child_args) {
+                Ok(code) => process::exit(code),
+                Err(e) => {
+                    eprintln!("--os-sandbox failed: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        if let Err(e) = platform::os_sandbox::apply_in_process_hardening() {
+            eprintln!("--os-sandbox failed: {}", e);
+            process::exit(1);
+        }
+    } else if os_sandbox_child {
+        if let Err(e) = platform::os_sandbox::apply_in_process_hardening() {
+            eprintln!("--os-sandbox worker hardening failed: {}", e);
+            process::exit(1);
+        }
+    }
 
     if let Some(ref pak_file) = bundle_path {
         let pak = match bundle::parse_from_file(
@@ -5385,7 +5458,11 @@ line2""";
 
             let id = uuid.v4();
             test.assert_eq(len(id), 36);
-            test.assert("m" in term.green("ok") || len(term.green("ok")) > 2);
+            if term.is_tty() {
+                test.assert("m" in term.green("ok") && len(term.green("ok")) > 2);
+            } else {
+                test.assert_eq(term.green("ok"), "ok");
+            }
 
             test.assert_eq(math.clamp(15, 0, 10), 10.0);
             test.assert_eq(math.lerp(0, 10, 0.5), 5.0);
@@ -6831,8 +6908,6 @@ test.assert_eq(models.Point(5, 6).y, 6);
 
     #[test]
     fn test_v016_stage2_pipelines_recover_and_templates() {
-        use std::cell::RefCell;
-        use std::rc::Rc;
         let code = r#"
 import strings;
 import log;
@@ -6920,23 +6995,23 @@ let custom = html_tag"<p>${user}:${x}</p>";
         assert!(map["u2"].equals(&Value::Int(42)));
         assert!(map["u3"].equals(&Value::from_str("HI")));
         assert!(map["boom"].equals(&Value::Int(0)));
-        assert!(map["scaled"].equals(&Value::List(Rc::new(RefCell::new(vec![
+        assert!(map["scaled"].equals(&Value::list(vec![
             Value::Int(10),
             Value::Int(20),
             Value::Int(30),
             Value::Int(40),
-        ])))));
+        ])));
         assert!(
-            map["cleaned"].equals(&Value::List(Rc::new(RefCell::new(vec![
+            map["cleaned"].equals(&Value::list(vec![
                 Value::from_str("a"),
                 Value::from_str("b"),
-            ]))))
+            ]))
         );
-        assert!(map["items"].equals(&Value::List(Rc::new(RefCell::new(vec![
+        assert!(map["items"].equals(&Value::list(vec![
             Value::Int(1),
             Value::Int(2),
             Value::Int(3),
-        ])))));
+        ])));
         assert!(map["d_text"].equals(&Value::from_str("OK")));
         assert!(map["r1_ok"].equals(&Value::Bool(true)));
         assert!(map["r2"].equals(&Value::from_str("OK")));
@@ -6955,10 +7030,10 @@ let custom = html_tag"<p>${user}:${x}</p>";
             ))
         );
         assert!(
-            map["sql_params"].equals(&Value::List(Rc::new(RefCell::new(vec![
+            map["sql_params"].equals(&Value::list(vec![
                 Value::from_str("alice"),
                 Value::Int(42),
-            ]))))
+            ]))
         );
         assert!(map["custom"].equals(&Value::from_str("<p>[alice]:[42]</p>")));
     }
@@ -8401,9 +8476,11 @@ c.send(222);
             .run(compile_source(tail_wake_src).unwrap())
             .unwrap();
         assert!(
-            tail_wake.equals(&Value::List(std::rc::Rc::new(std::cell::RefCell::new(
-                vec![Value::Int(111), Value::Int(222), Value::Unit,]
-            ))))
+            tail_wake.equals(&Value::list(vec![
+                Value::Int(111),
+                Value::Int(222),
+                Value::Unit,
+            ]))
         );
 
         // 2. Blocking task & channel inside spec "..." { ... } (Bug #2)
@@ -12563,7 +12640,7 @@ test.assert(jline.contains("\\u0007"));
         // 8. Non-panicking regressions: deep Value drop, math.clamp NaN, toml UTF-8 + cycle, sort NaN/mixed, buffer.blit i64::MIN
         let mut deep = Value::Int(1);
         for _ in 0..4000 {
-            deep = Value::List(std::rc::Rc::new(std::cell::RefCell::new(vec![deep])));
+            deep = Value::list(vec![deep]);
         }
         drop(deep);
 
@@ -12901,5 +12978,915 @@ r1 && c1 && d1 && g1 && p1 && j1
             let res = err_vm.run(compile_source(bad_call).unwrap());
             assert!(res.is_err(), "expected error for '{}', got {:?}", bad_call, res);
         }
+    }
+
+    #[test]
+    fn test_v021_stage1_perf_drop_and_fuzz_corpus() {
+        use crate::value::{BoundMethod, Closure, DictMap, StructDef, StructInstance, UpvalueState, new_dict_map};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        modules::reset_runtime_state();
+
+        // 1. Deep iterative Drop coverage across ListVec, DictMap, StructInstance, BoundMethod, and Closure upvalues
+        let mut deep_list = Value::Int(1);
+        for _ in 0..10_000 {
+            deep_list = Value::list(vec![deep_list]);
+        }
+        drop(deep_list);
+
+        let mut deep_dict = Value::Int(2);
+        for _ in 0..10_000 {
+            let mut m: DictMap = new_dict_map();
+            m.insert("next".to_string(), deep_dict);
+            deep_dict = Value::dict(m);
+        }
+        drop(deep_dict);
+
+        let def = Rc::new(StructDef {
+            ic_id: bytecode::next_ic_id(),
+            name: "ChainNode".to_string(),
+            field_names: vec!["child".to_string()],
+            field_index: [("child".to_string(), 0)].into_iter().collect(),
+            field_defaults: vec![None],
+            methods: crate::value::FastMap::default(),
+        });
+        let dummy_fn = Value::native_fn("noop", |_, _| Ok(Value::Unit));
+        let mut mixed = Value::Int(3);
+        for i in 0..6_000usize {
+            mixed = match i % 4 {
+                0 => Value::list(vec![mixed]),
+                1 => {
+                    let mut m = new_dict_map();
+                    m.insert("v".to_string(), mixed);
+                    Value::dict(m)
+                }
+                2 => Value::StructInstance(Rc::new(StructInstance {
+                    def: Rc::clone(&def),
+                    fields: RefCell::new(vec![mixed]),
+                })),
+                _ => Value::BoundMethod(Rc::new(BoundMethod {
+                    receiver: mixed,
+                    func: dummy_fn.clone(),
+                })),
+            };
+        }
+        drop(mixed);
+
+        let mut uv_chain = Value::Int(42);
+        for _ in 0..5_000 {
+            uv_chain = Value::list(vec![uv_chain]);
+        }
+        let sample_proto = compile_source("0").unwrap();
+        let closed_closure = Value::Closure(Rc::new(Closure {
+            proto: sample_proto,
+            upvalues: vec![Rc::new(RefCell::new(UpvalueState::Closed(uv_chain)))],
+            base_dir: None,
+            source_file: None,
+            captured_policy: None,
+        }));
+        let wrapped = Value::list(vec![closed_closure]);
+        drop(wrapped);
+
+        // Also test deep structure drop inside Askane VM runtime
+        let vm_deep_src = r#"
+let xs = [];
+let i = 0;
+while i < 3000 {
+    xs = [xs];
+    i = i + 1;
+}
+xs = unit;
+true
+"#;
+        let mut vm_drop = VM::new_with_sandbox(true);
+        let res_drop = vm_drop.run(compile_source(vm_deep_src).unwrap()).unwrap();
+        assert!(matches!(res_drop, Value::Bool(true)));
+
+        // 2. Verify BudgetCore + json.parse strict memory budget under small cap after fast-path optimization
+        let big_json = format!("[{}]", vec!["12345"; 8192].join(","));
+        let mut mem_vm = VM::new_with_sandbox(true);
+        let mut p_mem = Permissions::sandboxed();
+        p_mem.max_memory_bytes = Some(64 * 1024);
+        mem_vm.set_permissions(p_mem);
+        let json_script = format!("import json; json.parse({:?})", big_json);
+        let mem_err = mem_vm.run(compile_source(&json_script).unwrap()).unwrap_err();
+        assert!(mem_err.contains("memory budget"), "got: {}", mem_err);
+
+        // 3. Grammar-guided zero-panic fuzz corpus: Lexer -> Parser -> Compiler -> VM
+        let fragments = [
+            "let x = ", "fn f(a, b) { ", "match v { ", "0 => ", "_ => ", "try { ",
+            "} catch e { ", "defer { ", "with h as r { ", "sandbox(read: false) { ",
+            "needs fs; ", "struct S { x: 1 } ", "#{ a: 1, ", "[1, 2, ", "|> map(",
+            "|*> (_ + 1) ", "|?> ", "?.a ?? ", "for x in 0..5 { ", "while true { break; } ",
+            "\"str ${x=}\" ", "r\"raw\" ", "b\"bytes\" ", "log\"hi ${1}\" ",
+            "import json; ", "return ", "throw \"err\"; ", ";;", "()", "{}",
+        ];
+        let mut rng: u64 = 0x2026_0210_CAFE_BABE;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for i in 0..200usize {
+            let count = 2 + ((next_u64() as usize) % 10);
+            let mut src = String::new();
+            for _ in 0..count {
+                let frag = fragments[(next_u64() as usize) % fragments.len()];
+                src.push_str(frag);
+            }
+            if (i % 5) == 0 {
+                src.push_str("} } }");
+            }
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Ok(proto) = compile_source(&src) {
+                    let mut vm = VM::new_with_sandbox(true);
+                    let mut p = Permissions::sandboxed();
+                    p.max_instructions = Some(10_000);
+                    p.max_memory_bytes = Some(2 * 1024 * 1024);
+                    p.max_duration_ms = Some(200);
+                    vm.set_permissions(p);
+                    let _ = vm.run(proto);
+                }
+            }));
+            assert!(attempt.is_ok(), "Grammar fuzz iter {} panicked on: {}", i, src);
+        }
+
+        // 4. Mutated .askc bytecode corpus: decode_cached_proto + verify_proto + sandboxed VM
+        let base_proto = compile_source(
+            "fn f(n) { if n <= 0 { 0 } else { f(n - 1) + 1 } }\nlet xs = [1, 2, 3];\n#{ v: f(3), len: len(xs) }",
+        )
+        .unwrap();
+        let seed_hash = [0x11u8; 32];
+        let encoded = bytecode::encode_cached_proto(&base_proto, &seed_hash, false, false).unwrap();
+
+        for i in 0..150usize {
+            let mut buf = encoded.clone();
+            let flips = 1 + ((next_u64() as usize) % 6);
+            for _ in 0..flips {
+                let pos = (next_u64() as usize) % buf.len();
+                let mask = (next_u64() & 0xFF) as u8;
+                buf[pos] ^= mask;
+            }
+            if (i % 7) == 0 && buf.len() > 16 {
+                let new_len = 8 + ((next_u64() as usize) % (buf.len() - 8));
+                buf.truncate(new_len);
+            }
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Ok(proto) = bytecode::decode_cached_proto(&buf, &seed_hash, false, false) {
+                    let mut vm = VM::new_with_sandbox(true);
+                    let mut p = Permissions::sandboxed();
+                    p.max_instructions = Some(10_000);
+                    p.max_memory_bytes = Some(2 * 1024 * 1024);
+                    p.max_duration_ms = Some(200);
+                    vm.set_permissions(p);
+                    let _ = vm.run(Rc::new(proto));
+                }
+            }));
+            assert!(attempt.is_ok(), "Bytecode fuzz iter {} panicked!", i);
+        }
+    }
+
+    #[test]
+    fn test_v021_stage2_os_hardening_and_breaking_dx() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        // 1. WinHTTP DNS rebinding / SSRF IP validator
+        for bad in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.5",
+            "[::1]",
+            "::ffff:127.0.0.1",
+            "[fe80::1%12]",
+        ] {
+            let err = crate::modules::http::validate_winhttp_resolved_ip_str(
+                bad,
+                false,
+                &[],
+                &[],
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("DNS pinning") || err.contains("blocked"),
+                "expected DNS pinning error for {}, got {}",
+                bad,
+                err
+            );
+        }
+        let pub_ip = crate::modules::http::validate_winhttp_resolved_ip_str(
+            "93.184.216.34",
+            false,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(pub_ip, IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+        // Explicitly allowlisted loopback is permitted even under IPv4-mapped form
+        let mapped_ok = crate::modules::http::validate_winhttp_resolved_ip_str(
+            "::ffff:127.0.0.1",
+            false,
+            &[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))],
+            &[IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 1))],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            mapped_ok,
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 1))
+        );
+        // Literal IP mismatch rejects DNS switch
+        assert!(
+            crate::modules::http::validate_winhttp_resolved_ip_str(
+                "93.184.216.34",
+                false,
+                &[],
+                &[IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
+                true,
+            )
+            .is_err()
+        );
+
+        // 2. Handle-based TOCTOU FS verification
+        let dir = std::env::temp_dir().join(format!("askane_v021_stage2_os_fs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside_file = dir
+            .parent()
+            .unwrap()
+            .join(format!("askane_outside_{}.txt", std::process::id()));
+        std::fs::write(&outside_file, "secret").unwrap();
+        let script = r#"
+import fs;
+fs.write("data.txt", "hello ");
+fs.append("data.txt", "world");
+let txt = fs.read("data.txt");
+let raw = fs.read_bytes("data.txt");
+let n = fs.copy("data.txt", "copy.txt");
+let dir_ok = fs.walk(".");
+#{ txt: txt, raw: raw, n: n, count: len(dir_ok) }
+"#;
+        let mut vm = VM::new_with_sandbox(true);
+        vm.set_sandbox_root(dir.clone());
+        vm.set_current_dir(dir.clone());
+        let out = vm.run(compile_source(script).unwrap()).unwrap();
+        if let Value::Dict(d) = out {
+            let map = d.borrow();
+            assert!(map.get("txt").is_some_and(|v| v.equals(&Value::from_str("hello world"))));
+            assert!(map.get("n").is_some_and(|v| v.equals(&Value::Int(11))));
+        } else {
+            panic!("expected dict");
+        }
+        // Check final handle path rejects outside file even if handle is opened directly
+        let outside_opened = std::fs::File::open(&outside_file).unwrap();
+        let final_outside = crate::platform::os_fs::final_path_of_file(&outside_opened).unwrap();
+        assert!(
+            vm.verify_final_disk_path_allowed(&final_outside, false, "outside.txt")
+                .is_err()
+        );
+        drop(outside_opened);
+        let _ = std::fs::remove_file(&outside_file);
+        let dir_handle_canon = crate::platform::os_fs::verify_directory_no_reparse(&dir).unwrap();
+        vm.verify_final_disk_path_allowed(&dir_handle_canon, false, ".")
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. OS Sandbox CLI flags + Windows Low Integrity child token verification
+        assert!(parse_run_args(&["--os-sandbox".into(), "--unsafe".into(), "x.ask".into()]).is_err());
+        match parse_run_args(&["--os-sandbox".into(), "x.ask".into()]).unwrap() {
+            CliParseOutcome::Run {
+                os_sandbox,
+                os_sandbox_child,
+                ..
+            } => {
+                assert!(os_sandbox);
+                assert!(!os_sandbox_child);
+            }
+            CliParseOutcome::ExitZero => panic!("expected Run"),
+        }
+        let cmdline = String::from_utf16_lossy(&crate::platform::os_sandbox::quote_windows_cmdline(
+            std::ffi::OsStr::new("C:\\Program Files\\askane.exe"),
+            &[
+                std::ffi::OsString::from("a b"),
+                std::ffi::OsString::from("x\"y"),
+            ],
+        ));
+        assert!(cmdline.contains("\"C:\\Program Files\\askane.exe\" \"a b\" \"x\\\"y\""));
+
+        assert_ne!(
+            platform::os_sandbox::current_integrity_level(),
+            "unknown"
+        );
+        #[cfg(windows)]
+        {
+            if std::path::Path::new("C:\\Windows\\System32\\whoami.exe").is_file() {
+                let mut iso_vm = VM::new_with_sandbox(true);
+                let mut perms = Permissions::sandboxed();
+                perms.allow_exec = Some(vec!["whoami".to_string()]);
+                iso_vm.set_permissions(perms);
+                let res = iso_vm
+                    .run(
+                        compile_source(
+                            "import process; process.run(\"whoami\", [\"/groups\"], #{ isolate: true })",
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                let Value::Dict(d) = res else {
+                    panic!("expected dict");
+                };
+                let map = d.borrow();
+                let Some(Value::Str(stdout_s)) = map.get("stdout") else {
+                    panic!("expected stdout str");
+                };
+                let Some(Value::Str(stderr_s)) = map.get("stderr") else {
+                    panic!("expected stderr str");
+                };
+                assert!(
+                    map.get("code").is_some_and(|v| v.equals(&Value::Int(0))),
+                    "unexpected code={:?} stdout={:?} stderr={:?}",
+                    map.get("code").map(|v| format!("{}", v)),
+                    stdout_s,
+                    stderr_s
+                );
+                assert!(
+                    stdout_s.contains("S-1-16-4096"),
+                    "expected Low Mandatory Level S-1-16-4096 in whoami output, got:\n{}",
+                    stdout_s
+                );
+            }
+        }
+
+        // 4. process.run isolate option type check
+        let mut pvm = VM::new_with_sandbox(true);
+        let mut pperms = Permissions::sandboxed();
+        pperms.allow_exec = Some(vec!["git".to_string()]);
+        pvm.set_permissions(pperms);
+        let bad_iso = pvm
+            .run(compile_source("import process; process.run(\"git\", [], #{ isolate: 1 })").unwrap())
+            .unwrap_err();
+        assert!(bad_iso.contains("opts.isolate must be a bool"), "got: {}", bad_iso);
+
+        // 5. 0.21 breaking DX: read_line registry signature & non-TTY term behavior
+        let rl_doc = crate::registry::GLOBAL_BUILTINS
+            .iter()
+            .find(|(n, _, _)| *n == "read_line")
+            .unwrap();
+        assert_eq!(rl_doc.1, "read_line() -> str | unit");
+        let term_res = eval(
+            r#"
+import term;
+[term.is_tty(), term.red("hi"), term.green("ok"), term.bold("b")]
+"#,
+        );
+        if let Value::List(l) = term_res {
+            let items = &l.borrow().0;
+            if items[0].equals(&Value::Bool(false)) {
+                assert!(items[1].equals(&Value::from_str("hi")));
+                assert!(items[2].equals(&Value::from_str("ok")));
+                assert!(items[3].equals(&Value::from_str("b")));
+            }
+        } else {
+            panic!("expected list from term check");
+        }
+    }
+
+    #[test]
+    fn test_v021_stage3_software_triangle_rasterizer() {
+        // 1. P0 #[forbid(unsafe_code)] on mod raster
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let main_src = std::fs::read_to_string(manifest_dir.join("src").join("main.rs")).unwrap();
+        assert!(
+            main_src
+                .replace("\r\n", "\n")
+                .contains("#[forbid(unsafe_code)]\nmod raster;")
+        );
+        let raster_src = std::fs::read_to_string(manifest_dir.join("src").join("raster.rs")).unwrap();
+        assert!(!raster_src.contains("unsafe {") && !raster_src.contains("unsafe fn"));
+
+        // 2. Watertight top-left rule: two triangles forming exact 16x16 quad draw 256 pixels cleanly
+        let s = crate::surface::Surface::new_rgba8(32, 32, 0xFF00_0000, None).unwrap();
+        let mut buf = s.pixels;
+        let opts = crate::raster::RasterOptions {
+            lit: false,
+            cull_back: false,
+            depth_test: false,
+            ..Default::default()
+        };
+        let mk = |x: f32, y: f32| crate::raster::ScreenVertex {
+            x,
+            y,
+            z: 0.5,
+            inv_w: 1.0,
+            normal: crate::scene::geom::Vec3::new(0.0, 0.0, 1.0),
+            uv: [0.0, 0.0],
+            color: [0.0, 1.0, 0.0, 1.0],
+        };
+        let mut stats = crate::raster::RasterStats::default();
+        crate::raster::rasterize_screen_triangle(
+            mk(4.0, 4.0),
+            mk(20.0, 4.0),
+            mk(20.0, 20.0),
+            &mut buf,
+            None,
+            32,
+            32,
+            crate::surface::ClipRect::full(32, 32),
+            &opts,
+            false,
+            &mut stats,
+            |_| Ok(()),
+        )
+        .unwrap();
+        crate::raster::rasterize_screen_triangle(
+            mk(4.0, 4.0),
+            mk(20.0, 20.0),
+            mk(4.0, 20.0),
+            &mut buf,
+            None,
+            32,
+            32,
+            crate::surface::ClipRect::full(32, 32),
+            &opts,
+            false,
+            &mut stats,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(stats.pixels_drawn, 256);
+        let lit_count = buf.iter().filter(|&&c| c == 0xFF00_FF00).count();
+        assert_eq!(lit_count, 256);
+
+        // 3. End-to-end Askane script: Z-buffer occlusion, clear_depth, gfx.triangle, mesh.create + gfx.draw_mesh + clip + texture
+        let script = r#"
+import gfx;
+import geom;
+import mesh;
+import image;
+import test;
+
+gfx.headless(true, 64, 64);
+let surf = gfx.surface_new(64, 64);
+gfx.draw_to(surf, || {
+    gfx.clear(0, 0, 0);
+
+    // Draw front RED triangle at z=0.2, then back BLUE triangle at z=0.8 -> center must stay RED!
+    let px1 = gfx.triangle_shaded(
+        #{ x: 8, y: 8, z: 0.2, color: [255, 0, 0] },
+        #{ x: 56, y: 8, z: 0.2, color: [255, 0, 0] },
+        #{ x: 32, y: 56, z: 0.2, color: [255, 0, 0] },
+        #{ depth: true }
+    );
+    let px2 = gfx.triangle_shaded(
+        #{ x: 8, y: 8, z: 0.8, color: [0, 0, 255] },
+        #{ x: 56, y: 8, z: 0.8, color: [0, 0, 255] },
+        #{ x: 32, y: 56, z: 0.8, color: [0, 0, 255] },
+        #{ depth: true }
+    );
+    test.assert(px1 > 500);
+    test.assert_eq(px2, 0);
+    let c_mid = gfx.read_pixel(32, 24);
+    test.assert_eq((c_mid / 65536) % 256, 255);
+    test.assert_eq(c_mid % 256, 0);
+
+    // Clearing depth allows back triangle to draw if closer than clear (1.0)
+    gfx.clear_depth(surf);
+    let px3 = gfx.triangle_shaded(
+        #{ x: 24, y: 16, z: 0.5, color: [0, 255, 0] },
+        #{ x: 40, y: 16, z: 0.5, color: [0, 255, 0] },
+        #{ x: 32, y: 36, z: 0.5, color: [0, 255, 0] },
+        #{ depth: true }
+    );
+    test.assert(px3 > 50);
+    test.assert_eq((gfx.read_pixel(32, 24) / 256) % 256, 255);
+});
+
+// 3D Camera + Frustum clipping (quad extending past near plane z=0) + Texture + Lambert light
+let tex = image.new(2, 2, #{ format: "rgba8", fill: [200, 100, 50, 255] });
+let m = mesh.create(
+    [geom.vec3(-1.5, -1.0, 0.5), geom.vec3(1.5, -1.0, 0.5), geom.vec3(1.5, 1.5, -2.5), geom.vec3(-1.5, 1.5, -2.5)],
+    [0, 1, 2, 0, 2, 3],
+    #{
+        uvs: [geom.vec2(0, 0), geom.vec2(1, 0), geom.vec2(1, 1), geom.vec2(0, 1)],
+        colors: [[255, 255, 255], [255, 255, 255], [255, 255, 255], [255, 255, 255]],
+        name: "clip_quad"
+    }
+);
+let view = geom.mat4_look_at(geom.vec3(0, 0, 1), geom.vec3(0, 0, -2), geom.vec3(0, 1, 0));
+let proj = geom.mat4_perspective(geom.deg_to_rad(60), 1.0, 0.5, 50.0);
+let vp = geom.mat4_mul(proj, view);
+
+let surf3d = gfx.surface_new(64, 64);
+let stats3d = gfx.draw_mesh(m, vp, #{
+    target: surf3d,
+    texture: tex,
+    clear_depth: true,
+    light_dir: geom.vec3(0.0, 1.0, 1.0),
+    ambient: 0.4,
+    wireframe: true
+});
+test.assert_eq(stats3d.triangles_in, 2);
+test.assert(stats3d.triangles_clipped >= 2);
+test.assert(stats3d.pixels_drawn > 200);
+
+// 2D gfx.triangle honoring Camera2D
+gfx.clear(0, 0, 0);
+gfx.triangle(10, 10, 50, 10, 30, 50, 255, 128, 0);
+let p2d = gfx.read_pixel(30, 25);
+test.assert_eq((p2d / 65536) % 256, 255);
+test.assert_eq((p2d / 256) % 256, 128);
+
+// Self-texture error + bad index check cleanly rejected without panic
+test.assert_err(|| gfx.draw_mesh(m, vp, #{ target: surf3d, texture: surf3d }), "cannot use target surface");
+test.assert_err(|| mesh.create([geom.vec3(0,0,0)], [0, 1, 2]), "out of 0..1 bounds");
+
+let h1 = "";
+gfx.draw_to(surf3d, || { h1 = gfx.frame_hash(); });
+mesh.close(m);
+gfx.surface_free(surf);
+gfx.surface_free(surf3d);
+gfx.headless(false);
+len(h1) == 16
+"#;
+        let out = eval(script);
+        assert!(out.equals(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn test_v021_stage4_ttf_and_compressed_audio() {
+        // 1. Verify #[forbid(unsafe_code)] on font_ttf and zero unsafe across new audio codecs
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let main_src = std::fs::read_to_string(manifest_dir.join("src").join("main.rs")).unwrap();
+        assert!(
+            main_src
+                .replace("\r\n", "\n")
+                .contains("#[forbid(unsafe_code)]\nmod font_ttf;")
+        );
+        for f in [
+            "src/font_ttf.rs",
+            "src/media/audio/compressed.rs",
+            "src/media/audio/flac.rs",
+            "src/media/audio/mp3.rs",
+            "src/media/audio/ogg.rs",
+        ] {
+            let src = std::fs::read_to_string(manifest_dir.join(f)).unwrap();
+            assert!(!src.contains("unsafe {") && !src.contains("unsafe fn"), "unsafe in {}", f);
+        }
+
+        // 2. Build a genuine minimal TrueType (.ttf) font binary with fake hinting bytecode (must be ignored safely!)
+        let build_minimal_ttf = || -> Vec<u8> {
+            fn be16(v: u16) -> [u8; 2] { v.to_be_bytes() }
+            fn be16s(v: i16) -> [u8; 2] { v.to_be_bytes() }
+            fn be32(v: u32) -> [u8; 4] { v.to_be_bytes() }
+
+            // head (54 bytes): unitsPerEm=1000, indexToLocFormat=1 (long)
+            let mut head = vec![0u8; 54];
+            head[0..4].copy_from_slice(&be32(0x0001_0000));
+            head[18..20].copy_from_slice(&be16(1000));
+            head[50..52].copy_from_slice(&be16s(1));
+
+            // hhea (36 bytes): ascender=800, descender=-200, lineGap=100, numberOfHMetrics=2
+            let mut hhea = vec![0u8; 36];
+            hhea[0..4].copy_from_slice(&be32(0x0001_0000));
+            hhea[4..6].copy_from_slice(&be16s(800));
+            hhea[6..8].copy_from_slice(&be16s(-200));
+            hhea[8..10].copy_from_slice(&be16s(100));
+            hhea[34..36].copy_from_slice(&be16(2));
+
+            // maxp (6 bytes): numGlyphs=2 (0=.notdef empty, 1='A' triangle glyph)
+            let mut maxp = vec![0u8; 6];
+            maxp[0..4].copy_from_slice(&be32(0x0000_5000));
+            maxp[4..6].copy_from_slice(&be16(2));
+
+            // hmtx (8 bytes): 2 glyphs * (adv=700, lsb=50)
+            let mut hmtx = Vec::new();
+            hmtx.extend_from_slice(&be16(500));
+            hmtx.extend_from_slice(&be16s(0));
+            hmtx.extend_from_slice(&be16(700));
+            hmtx.extend_from_slice(&be16s(50));
+
+            // glyf glyph 1: simple 1-contour triangle (50,0) -> (350,750) -> (650,0) with 4 fake hinting bytes skipped!
+            let mut glyf = Vec::new();
+            glyf.extend_from_slice(&be16s(1)); // numContours = 1
+            glyf.extend_from_slice(&be16s(50));
+            glyf.extend_from_slice(&be16s(0));
+            glyf.extend_from_slice(&be16s(650));
+            glyf.extend_from_slice(&be16s(750));
+            glyf.extend_from_slice(&be16(2)); // endPts[0] = 2 (3 points)
+            glyf.extend_from_slice(&be16(4)); // instructionLength = 4
+            glyf.extend_from_slice(&[0xFF, 0xFE, 0xBA, 0xAD]); // malformed hinting bytecode (must be ignored!)
+            glyf.extend_from_slice(&[0x01, 0x01, 0x01]); // flags: all on-curve, 16-bit signed dx/dy
+            // x deltas: +50, +300, +300
+            glyf.extend_from_slice(&be16s(50));
+            glyf.extend_from_slice(&be16s(300));
+            glyf.extend_from_slice(&be16s(300));
+            // y deltas: +0, +750, -750
+            glyf.extend_from_slice(&be16s(0));
+            glyf.extend_from_slice(&be16s(750));
+            glyf.extend_from_slice(&be16s(-750));
+
+            // loca (long: 3 * u32): [0, 0, glyf.len()] -> glyph 0 empty, glyph 1 = 0..glyf.len()
+            let mut loca = Vec::new();
+            loca.extend_from_slice(&be32(0));
+            loca.extend_from_slice(&be32(0));
+            loca.extend_from_slice(&be32(glyf.len() as u32));
+
+            // cmap Format 4 mapping only 'A' (65) -> gid 1 (2 segments: [65..=65] delta = 1 - 65 = -64, and [0xFFFF..=0xFFFF])
+            let mut cmap = Vec::new();
+            cmap.extend_from_slice(&be16(0)); // version
+            cmap.extend_from_slice(&be16(1)); // numTables
+            cmap.extend_from_slice(&be16(3)); // platform Windows
+            cmap.extend_from_slice(&be16(1)); // encoding Unicode BMP
+            cmap.extend_from_slice(&be32(12)); // subtable offset
+            // subtable @ 12
+            let sub_len = 16 + 2 * 2 * 4;
+            cmap.extend_from_slice(&be16(4)); // format 4
+            cmap.extend_from_slice(&be16(sub_len as u16));
+            cmap.extend_from_slice(&be16(0)); // lang
+            cmap.extend_from_slice(&be16(4)); // segCountX2 = 2*2
+            cmap.extend_from_slice(&be16(4)); // searchRange
+            cmap.extend_from_slice(&be16(1)); // entrySelector
+            cmap.extend_from_slice(&be16(0)); // rangeShift
+            cmap.extend_from_slice(&be16(65)); // endCode[0]
+            cmap.extend_from_slice(&be16(0xFFFF)); // endCode[1]
+            cmap.extend_from_slice(&be16(0)); // reservedPad
+            cmap.extend_from_slice(&be16(65)); // startCode[0]
+            cmap.extend_from_slice(&be16(0xFFFF)); // startCode[1]
+            cmap.extend_from_slice(&be16s(-64)); // idDelta[0]
+            cmap.extend_from_slice(&be16s(1)); // idDelta[1]
+            cmap.extend_from_slice(&be16(0)); // idRangeOffset[0]
+            cmap.extend_from_slice(&be16(0)); // idRangeOffset[1]
+
+            // Fake hinting fpgm/prep tables that must be completely skipped
+            let fpgm = vec![0xFFu8; 16];
+            let tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+                (b"cmap", cmap),
+                (b"fpgm", fpgm),
+                (b"glyf", glyf),
+                (b"head", head),
+                (b"hhea", hhea),
+                (b"hmtx", hmtx),
+                (b"loca", loca),
+                (b"maxp", maxp),
+            ];
+            let hdr_sz = 12 + tables.len() * 16;
+            let mut file = Vec::new();
+            file.extend_from_slice(&be32(0x0001_0000));
+            file.extend_from_slice(&be16(tables.len() as u16));
+            file.extend_from_slice(&be16(128));
+            file.extend_from_slice(&be16(3));
+            file.extend_from_slice(&be16(0));
+            let mut cur_off = hdr_sz;
+            for (tag, data) in &tables {
+                file.extend_from_slice(*tag);
+                file.extend_from_slice(&be32(0));
+                file.extend_from_slice(&be32(cur_off as u32));
+                file.extend_from_slice(&be32(data.len() as u32));
+                cur_off += data.len();
+            }
+            for (_, data) in &tables {
+                file.extend_from_slice(data);
+            }
+            file
+        };
+
+        let ttf_bytes = build_minimal_ttf();
+        let ttf_budget = crate::budget::BudgetCore::new(Some(4 * 1024 * 1024), Some(4 * 1024 * 1024));
+        let mut parsed = crate::font_ttf::parse_ttf_bytes(&ttf_bytes, Some(&ttf_budget)).unwrap();
+        assert_eq!(parsed.lookup_glyph_id('A' as u32), 1);
+        let (gw, gh, _, _, adv, cov) = parsed.rasterize_glyph_r8('A' as u32, 32).unwrap();
+        assert!(gw > 8 && gh > 8 && adv > 8);
+        assert!(cov.iter().any(|&v| v == 255));
+        assert!(cov.iter().any(|&v| v > 0 && v < 255)); // 4x4 AA gradient edge pixels!
+        parsed.refund_to(Some(&ttf_budget));
+        assert_eq!(ttf_budget.used_bytes(), 0);
+
+        // End-to-end Askane script test with gfx.font_load_ttf + gfx.draw_text
+        let tmp_dir = std::env::temp_dir().join(format!("askane_v021_s4_ttf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("test.ttf"), &ttf_bytes).unwrap();
+        let ttf_script = r#"
+import gfx;
+import test;
+gfx.headless(true, 64, 64);
+let fid = gfx.font_load_ttf("test.ttf");
+let lh = gfx.text_line_height(fid, 24);
+let m = gfx.measure_text(fid, "AA", 24);
+gfx.clear(0, 0, 0);
+gfx.draw_text(fid, 8, 8, "AA", 24, [255, 255, 255]);
+let h = gfx.frame_hash();
+let found = 0;
+let y = 0;
+while y < 64 {
+    let x = 0;
+    while x < 64 {
+        if gfx.read_pixel(x, y) != 0 {
+            found = found + 1;
+        }
+        x = x + 1;
+    }
+    y = y + 1;
+}
+gfx.font_free(fid);
+gfx.headless(false);
+test.assert(lh >= 20);
+test.assert(m.width > 16);
+test.assert(found > 20);
+len(h) == 16
+"#;
+        let mut svm = VM::new_with_sandbox(true);
+        svm.set_sandbox_root(tmp_dir.clone());
+        svm.set_current_dir(tmp_dir.clone());
+        assert!(svm.run(compile_source(ttf_script).unwrap()).unwrap().equals(&Value::Bool(true)));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Fuzz TTF corpus (160 mutated inputs + zero leaks + zero panics)
+        let mut rng: u64 = 0x77F0_4444_9999_2026;
+        let mut next_u64 = || -> u64 {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        for i in 0..160usize {
+            let mut sample = ttf_bytes.clone();
+            let op = (next_u64() % 4) as usize;
+            match op {
+                0 if !sample.is_empty() => sample.truncate((next_u64() as usize) % (sample.len() + 1)),
+                1 => {
+                    let pos = (next_u64() as usize) % sample.len();
+                    sample[pos] ^= ((next_u64() & 0xFF) as u8).max(1);
+                }
+                2 => {
+                    for _ in 0..4 {
+                        let pos = (next_u64() as usize) % sample.len();
+                        sample[pos] = (next_u64() & 0xFF) as u8;
+                    }
+                }
+                _ => sample = vec![0x4F, 0x54, 0x54, 0x4F, 0, 0, 0, 0, 0, 0, 0, 0], // OTTO CFF check
+            }
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Ok(mut f) = crate::font_ttf::parse_ttf_bytes(&sample, Some(&ttf_budget)) {
+                    let _ = f.rasterize_glyph_r8('A' as u32, 24);
+                    f.refund_to(Some(&ttf_budget));
+                }
+            }));
+            assert!(res.is_ok(), "TTF fuzz panicked at iter {}", i);
+            assert_eq!(ttf_budget.used_bytes(), 0, "TTF budget leak at iter {}", i);
+        }
+
+        // 3. Build real spec-compliant multi-frame FLAC binary (STREAMINFO + CONSTANT frame 44100 Hz 16-bit mono)
+        let build_minimal_flac = || -> Vec<u8> {
+            fn flac_crc8(bytes: &[u8]) -> u8 {
+                let mut crc = 0u8;
+                for &b in bytes {
+                    crc ^= b;
+                    for _ in 0..8 {
+                        crc = if (crc & 0x80) != 0 { (crc << 1) ^ 0x07 } else { crc << 1 };
+                    }
+                }
+                crc
+            }
+            let mut out = Vec::new();
+            out.extend_from_slice(b"fLaC");
+            out.push(0x80); // last-metadata-block = 1, type = 0 (STREAMINFO)
+            out.extend_from_slice(&[0, 0, 34]); // length = 34
+            let mut si = vec![0u8; 34];
+            si[0..2].copy_from_slice(&192u16.to_be_bytes()); // min_block = 192
+            si[2..4].copy_from_slice(&192u16.to_be_bytes()); // max_block = 192
+            // sr = 44100 (20 bits), ch = 1 (stored 0, 3 bits), bps = 16 (stored 15, 5 bits), total = 192 (36 bits)
+            let sr = 44100u32;
+            si[10] = (sr >> 12) as u8;
+            si[11] = (sr >> 4) as u8;
+            si[12] = (((sr & 0xF) as u8) << 4) | 0x00 | 0x00; // ch-1=0, bps-1 top bit=0
+            si[13] = 0xF0; // bps-1 low 4 bits = 15 (16-bit), total top 4 bits = 0
+            si[17] = 192; // total = 192
+            out.extend_from_slice(&si);
+
+            // Frame 0: blocksize_code=1 (192 samples), sr_code=0 (STREAMINFO), ch=0 (1 ch), bps=0 (STREAMINFO)
+            let hdr = [0xFFu8, 0xF8, 0x10, 0x00, 0x00]; // + UTF-8 frame=0
+            out.extend_from_slice(&hdr);
+            out.push(flac_crc8(&hdr));
+            // Subframe: CONSTANT (0x00), 16-bit sample = 0x4000 (0.5 amplitude)
+            out.push(0x00);
+            out.extend_from_slice(&0x4000i16.to_be_bytes());
+            out.extend_from_slice(&[0x00, 0x00]); // CRC-16 footer
+            out
+        };
+
+        let flac_bytes = build_minimal_flac();
+        // Verify Vorbis IMDCT against exact O(N^2) cosine reference at N=64
+        let mut test_spec = [0.0f32; 32];
+        test_spec[0] = 0.75;
+        test_spec[3] = -0.35;
+        test_spec[11] = 0.2;
+        let mut fast_out = [0.0f32; 64];
+        crate::media::audio::ogg::vorbis_imdct(&test_spec, &mut fast_out, 64);
+        for (n_i, &fast_val) in fast_out.iter().enumerate() {
+            let mut ref_sum = 0.0f64;
+            for (k_i, &xk) in test_spec.iter().enumerate() {
+                let ang = std::f64::consts::PI / 128.0 * ((2 * n_i + 1 + 32) as f64) * ((2 * k_i + 1) as f64);
+                ref_sum += (xk as f64) * ang.cos();
+            }
+            assert!(
+                (fast_val as f64 - ref_sum).abs() < 1e-4,
+                "vorbis_imdct mismatch at {}: fast={} ref={}",
+                n_i,
+                fast_val,
+                ref_sum
+            );
+        }
+
+        // Verify opt-in & --deterministic gates on audio.load
+        let mut det_vm = VM::new_with_sandbox(true);
+        det_vm.set_deterministic(true);
+        let flac_lit = format!(
+            "b\"{}\"",
+            flac_bytes.iter().map(|b| format!("\\x{:02x}", b)).collect::<String>()
+        );
+        let det_err = det_vm
+            .run(
+                compile_source(&format!(
+                    "import audio; audio.load({}, #{{ compressed: true }})",
+                    flac_lit
+                ))
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert!(det_err.contains("E_AUDIO_NONDET"), "got: {}", det_err);
+
+        let mut opt_vm = VM::new_with_sandbox(true);
+        let optin_err = opt_vm
+            .run(compile_source(&format!("import audio; audio.load({})", flac_lit)).unwrap())
+            .unwrap_err();
+        assert!(optin_err.contains("compressed: true"), "got: {}", optin_err);
+
+        let snd_ok = eval(&format!(
+            r#"
+import audio;
+import test;
+let s = audio.load({}, #{{ compressed: true }});
+test.assert(s.frames() > 190);
+test.assert(s.channels() == 2);
+s.frames()
+"#,
+            flac_lit
+        ));
+        if let Value::Int(frames) = snd_ok {
+            assert!(frames >= 200);
+        } else {
+            panic!("expected sound frame count int");
+        }
+
+        // Compressed audio fuzz corpus (FLAC / OGG / MP3) -> zero panics, zero BudgetCore leaks!
+        let audio_budget = std::sync::Arc::new(crate::budget::BudgetCore::new(
+            Some(64 * 1024 * 1024),
+            Some(64 * 1024 * 1024),
+        ));
+        let ogg_seed = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x1e\x01vorbis\x00\x00\x00\x00\x02\x44\xac\x00\x00\x00\x00\x00\x00\x00\xee\x02\x00\x00\x00\x00\x00\xb8\x01".to_vec();
+        let mp3_seed = b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x64\x00\x00\x00\x00".to_vec();
+        let seeds = [flac_bytes, ogg_seed, mp3_seed];
+        for i in 0..160usize {
+            let mut sample = seeds[i % seeds.len()].clone();
+            let op = (next_u64() % 4) as usize;
+            if !sample.is_empty() {
+                match op {
+                    0 => sample.truncate((next_u64() as usize) % (sample.len() + 1)),
+                    1 => {
+                        let p = (next_u64() as usize) % sample.len();
+                        sample[p] ^= ((next_u64() & 0xFF) as u8).max(1);
+                    }
+                    2 => {
+                        for _ in 0..4 {
+                            let p = (next_u64() as usize) % sample.len();
+                            sample[p] = (next_u64() & 0xFF) as u8;
+                        }
+                    }
+                    _ => sample.extend_from_slice(&[0xFF, 0xF8, 0xFF, 0x00]),
+                }
+            }
+            let b_ref = &audio_budget;
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(codec) = crate::media::audio::compressed::detect_compressed_codec(&sample) {
+                    let _ = crate::media::audio::compressed::decode_compressed_sound(
+                        codec,
+                        &sample,
+                        None,
+                        true,
+                        false,
+                        Some(b_ref),
+                        None,
+                    );
+                }
+            }));
+            assert!(res.is_ok(), "Audio compressed fuzz panicked at iter {}", i);
+        }
+        assert_eq!(audio_budget.used_bytes(), 0);
     }
 }

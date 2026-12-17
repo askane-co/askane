@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-use std::rc::Rc;
 
 use crate::modules::build_module;
 use crate::value::{DictMap, Value, new_dict_map, new_dict_with_capacity};
@@ -164,7 +162,7 @@ fn cli_parse(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     out.insert("options".to_string(), Value::dict(options));
     out.insert(
         "positional".to_string(),
-        Value::List(Rc::new(RefCell::new(positional))),
+        Value::list(positional),
     );
     vm.charge_alloc(approx_alloc.max(256))?;
     Ok(Value::dict(out))

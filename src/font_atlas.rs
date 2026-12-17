@@ -4,6 +4,7 @@ use crate::budget::BudgetCore;
 use crate::camera::Camera2D;
 use crate::font_bitmap::{bitmap_scaled_dims, rasterize_bitmap_glyph, BITMAP_CELL_H};
 use crate::font_bmfont::BmFont;
+use crate::font_ttf::TtfFont;
 use crate::surface::{blend_rgb_alpha_on, ClipRect, PixelFormat, Surface};
 
 pub const ATLAS_PAGE_DIM: i32 = 1024;
@@ -34,8 +35,23 @@ struct ShelfPage {
     used_pixels: usize,
 }
 
+#[derive(Clone, Debug)]
+pub enum LoadedFont {
+    BmFont(BmFont),
+    Ttf(TtfFont),
+}
+
+impl LoadedFont {
+    pub fn refund_to(&mut self, budget: Option<&BudgetCore>) {
+        match self {
+            Self::BmFont(f) => f.refund_to(budget),
+            Self::Ttf(f) => f.refund_to(budget),
+        }
+    }
+}
+
 pub struct FontSystem {
-    pub fonts: Vec<Option<BmFont>>,
+    pub fonts: Vec<Option<LoadedFont>>,
     entries: HashMap<u64, CachedGlyph>,
     pages: Vec<ShelfPage>,
     pub flush_count: u64,
@@ -82,6 +98,14 @@ impl FontSystem {
     }
 
     pub fn register_bmfont(&mut self, font: BmFont) -> Result<usize, String> {
+        self.register_loaded_font(LoadedFont::BmFont(font))
+    }
+
+    pub fn register_ttf(&mut self, font: TtfFont) -> Result<usize, String> {
+        self.register_loaded_font(LoadedFont::Ttf(font))
+    }
+
+    fn register_loaded_font(&mut self, font: LoadedFont) -> Result<usize, String> {
         if self.active_bmfont_count() >= MAX_FONT_HANDLES {
             return Err(format!("Maximum font handle limit ({}) reached", MAX_FONT_HANDLES));
         }
@@ -142,9 +166,14 @@ impl FontSystem {
             return Ok(size);
         }
         let font = self.fonts[(font_id - 1) as usize].as_ref().unwrap();
-        let lh = ((font.line_height as f64 * size as f64) / (font.size.max(1) as f64))
-            .round()
-            .max(1.0) as i32;
+        let lh = match font {
+            LoadedFont::BmFont(bm) => {
+                ((bm.line_height as f64 * size as f64) / (bm.size.max(1) as f64))
+                    .round()
+                    .max(1.0) as i32
+            }
+            LoadedFont::Ttf(ttf) => ttf.line_height_px(size),
+        };
         Ok(lh)
     }
 
@@ -261,55 +290,78 @@ impl FontSystem {
         let font = self.fonts[(font_id - 1) as usize]
             .as_ref()
             .ok_or_else(|| "Invalid font handle".to_string())?;
-        let scale = (size as f64) / (font.size.max(1) as f64);
+        match font {
+            LoadedFont::BmFont(bm) => {
+                let scale = (size as f64) / (bm.size.max(1) as f64);
+                if let Some(bg) = bm.glyphs.get(&cp) {
+                    let dw = if bg.width == 0 {
+                        0
+                    } else {
+                        ((bg.width as f64) * scale).round().max(1.0) as i32
+                    };
+                    let dh = if bg.height == 0 {
+                        0
+                    } else {
+                        ((bg.height as f64) * scale).round().max(1.0) as i32
+                    };
+                    let xoff = ((bg.xoffset as f64) * scale).round() as i32;
+                    let yoff = ((bg.yoffset as f64) * scale).round() as i32;
+                    let xadv = ((bg.xadvance as f64) * scale).round().max(0.0) as i32;
 
-        if let Some(bg) = font.glyphs.get(&cp) {
-            let dw = if bg.width == 0 {
-                0
-            } else {
-                ((bg.width as f64) * scale).round().max(1.0) as i32
-            };
-            let dh = if bg.height == 0 {
-                0
-            } else {
-                ((bg.height as f64) * scale).round().max(1.0) as i32
-            };
-            let xoff = ((bg.xoffset as f64) * scale).round() as i32;
-            let yoff = ((bg.yoffset as f64) * scale).round() as i32;
-            let xadv = ((bg.xadvance as f64) * scale).round().max(0.0) as i32;
-
-            let mut cov = Vec::new();
-            let (page_idx, ax, ay) = if dw > 0 && dh > 0 {
-                if dw + 1 > ATLAS_PAGE_DIM || dh + 1 > ATLAS_PAGE_DIM {
-                    return Err("Glyph dimensions exceed FontAtlas page size (1024x1024)".to_string());
+                    let mut cov = Vec::new();
+                    let (page_idx, ax, ay) = if dw > 0 && dh > 0 {
+                        if dw + 1 > ATLAS_PAGE_DIM || dh + 1 > ATLAS_PAGE_DIM {
+                            return Err("Glyph dimensions exceed FontAtlas page size (1024x1024)".to_string());
+                        }
+                        let page = &bm.pages[bg.page];
+                        cov.resize((dw as usize) * (dh as usize), 0u8);
+                        for py in 0..dh {
+                            let sy = bg.y + (((py as i64) * (bg.height as i64)) / (dh as i64)).clamp(0, (bg.height - 1) as i64) as i32;
+                            let srow = (sy as usize) * (page.width as usize);
+                            let drow = (py as usize) * (dw as usize);
+                            for px in 0..dw {
+                                let sx = bg.x + (((px as i64) * (bg.width as i64)) / (dw as i64)).clamp(0, (bg.width - 1) as i64) as i32;
+                                cov[drow + (px as usize)] = page.coverage[srow + (sx as usize)];
+                            }
+                        }
+                        self.alloc_glyph_slot(dw, dh, &cov, budget)?
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let g = CachedGlyph {
+                        page_idx,
+                        x: ax,
+                        y: ay,
+                        w: dw,
+                        h: dh,
+                        xoffset: xoff,
+                        yoffset: yoff,
+                        xadvance: xadv,
+                    };
+                    self.entries.insert(k, g);
+                    return Ok(g);
                 }
-                let page = &font.pages[bg.page];
-                cov.resize((dw as usize) * (dh as usize), 0u8);
-                for py in 0..dh {
-                    let sy = bg.y + (((py as i64) * (bg.height as i64)) / (dh as i64)).clamp(0, (bg.height - 1) as i64) as i32;
-                    let srow = (sy as usize) * (page.width as usize);
-                    let drow = (py as usize) * (dw as usize);
-                    for px in 0..dw {
-                        let sx = bg.x + (((px as i64) * (bg.width as i64)) / (dw as i64)).clamp(0, (bg.width - 1) as i64) as i32;
-                        cov[drow + (px as usize)] = page.coverage[srow + (sx as usize)];
-                    }
-                }
-                self.alloc_glyph_slot(dw, dh, &cov, budget)?
-            } else {
-                (0, 0, 0)
-            };
-            let g = CachedGlyph {
-                page_idx,
-                x: ax,
-                y: ay,
-                w: dw,
-                h: dh,
-                xoffset: xoff,
-                yoffset: yoff,
-                xadvance: xadv,
-            };
-            self.entries.insert(k, g);
-            return Ok(g);
+            }
+            LoadedFont::Ttf(ttf) => {
+                let (gw, gh, xoff, yoff, xadv, cov) = ttf.rasterize_glyph_r8(cp, size)?;
+                let (page_idx, ax, ay) = if gw > 0 && gh > 0 {
+                    self.alloc_glyph_slot(gw, gh, &cov, budget)?
+                } else {
+                    (0, 0, 0)
+                };
+                let g = CachedGlyph {
+                    page_idx,
+                    x: ax,
+                    y: ay,
+                    w: gw,
+                    h: gh,
+                    xoffset: xoff,
+                    yoffset: yoff,
+                    xadvance: xadv,
+                };
+                self.entries.insert(k, g);
+                return Ok(g);
+            }
         }
 
         // Unknown BMFont codepoint: fall back cleanly to deterministic bitmap box
@@ -341,17 +393,22 @@ impl FontSystem {
             return w;
         }
         let font = self.fonts[(font_id - 1) as usize].as_ref().unwrap();
-        let scale = (size as f64) / (font.size.max(1) as f64);
-        let adv = font
-            .glyphs
-            .get(&cp)
-            .map(|g| ((g.xadvance as f64) * scale).round().max(0.0) as i32)
-            .unwrap_or_else(|| bitmap_scaled_dims(size).0);
-        let kern = prev_cp
-            .and_then(|p| font.kernings.get(&(p, cp)).copied())
-            .map(|k| ((k as f64) * scale).round() as i32)
-            .unwrap_or(0);
-        adv + kern
+        match font {
+            LoadedFont::BmFont(bm) => {
+                let scale = (size as f64) / (bm.size.max(1) as f64);
+                let adv = bm
+                    .glyphs
+                    .get(&cp)
+                    .map(|g| ((g.xadvance as f64) * scale).round().max(0.0) as i32)
+                    .unwrap_or_else(|| bitmap_scaled_dims(size).0);
+                let kern = prev_cp
+                    .and_then(|p| bm.kernings.get(&(p, cp)).copied())
+                    .map(|k| ((k as f64) * scale).round() as i32)
+                    .unwrap_or(0);
+                adv + kern
+            }
+            LoadedFont::Ttf(ttf) => ttf.advance_px(cp, size) + ttf.kerning_px(prev_cp, cp, size),
+        }
     }
 
     pub fn measure_text(&self, font_id: i64, size: i32, text: &str) -> Result<(i32, i32, i32, usize), String> {
@@ -430,11 +487,15 @@ impl FontSystem {
                 let cp = ch as u32;
                 let g = self.get_or_cache_glyph(font_id, size, cp, budget)?;
                 let kern = if font_id != 0 {
-                    let font = self.fonts[(font_id - 1) as usize].as_ref().unwrap();
-                    let scale = (size as f64) / (font.size.max(1) as f64);
-                    prev.and_then(|p| font.kernings.get(&(p, cp)).copied())
-                        .map(|k| ((k as f64) * scale).round() as i32)
-                        .unwrap_or(0)
+                    match self.fonts[(font_id - 1) as usize].as_ref().unwrap() {
+                        LoadedFont::BmFont(bm) => {
+                            let scale = (size as f64) / (bm.size.max(1) as f64);
+                            prev.and_then(|p| bm.kernings.get(&(p, cp)).copied())
+                                .map(|k| ((k as f64) * scale).round() as i32)
+                                .unwrap_or(0)
+                        }
+                        LoadedFont::Ttf(ttf) => ttf.kerning_px(prev, cp, size),
+                    }
                 } else {
                     0
                 };

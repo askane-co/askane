@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -115,7 +114,7 @@ impl DomNode {
         map.insert("text".to_string(), Value::from_str(self.text.clone()));
         map.insert(
             "children".to_string(),
-            Value::List(Rc::new(RefCell::new(child_vals))),
+            Value::list(child_vals),
         );
         Value::dict(map)
     }
@@ -502,14 +501,14 @@ pub(crate) fn html_select(vm: &mut VM, args: &[Value]) -> Result<Value, String> 
     };
     let parts: Vec<&str> = sel.split_whitespace().collect();
     if parts.is_empty() {
-        return Ok(Value::List(Rc::new(RefCell::new(Vec::new()))));
+        return Ok(Value::list(Vec::new()));
     }
     let mut out = Vec::new();
     let mut visited = std::collections::HashSet::new();
     let mut steps = 0usize;
     collect_matching(vm, &root, &parts, 0, &mut out, 0, &mut visited, &mut steps)?;
     vm.charge_alloc(out.len().saturating_mul(std::mem::size_of::<Value>()))?;
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn extract_node_text(

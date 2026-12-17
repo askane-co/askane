@@ -88,8 +88,20 @@ impl BudgetCore {
         }
     }
 
+    #[inline]
     pub fn charge_alloc(&self, bytes: u64) -> Result<(), String> {
+        if bytes == 0 {
+            return Ok(());
+        }
         let limit = self.limit_bytes.load(Ordering::Acquire);
+        if limit == UNLIMITED_BUDGET && bytes < (1 << 60) {
+            let prev = self.used_bytes.fetch_add(bytes, Ordering::AcqRel);
+            let next = prev.saturating_add(bytes);
+            if next > self.peak_bytes.load(Ordering::Relaxed) {
+                self.peak_bytes.fetch_max(next, Ordering::AcqRel);
+            }
+            return Ok(());
+        }
         let mut cur = self.used_bytes.load(Ordering::Acquire);
         loop {
             let next = cur.saturating_add(bytes);
@@ -107,7 +119,9 @@ impl BudgetCore {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    self.peak_bytes.fetch_max(next, Ordering::AcqRel);
+                    if next > self.peak_bytes.load(Ordering::Relaxed) {
+                        self.peak_bytes.fetch_max(next, Ordering::AcqRel);
+                    }
                     return Ok(());
                 }
                 Err(actual) => cur = actual,

@@ -855,6 +855,7 @@ impl VM {
         &self.budget
     }
 
+    #[inline]
     pub fn charge_alloc(&mut self, bytes: usize) -> Result<(), String> {
         self.budget.charge_alloc(bytes as u64)
     }
@@ -1014,7 +1015,7 @@ impl VM {
         }
     }
 
-    fn is_ip_explicitly_allowlisted(&self, ip: std::net::IpAddr) -> bool {
+    pub fn is_ip_explicitly_allowlisted(&self, ip: std::net::IpAddr) -> bool {
         let Some(allowed) = &self.permissions.allow_net else {
             return false;
         };
@@ -1054,11 +1055,34 @@ impl VM {
         false
     }
 
-    pub fn resolve_and_validate_addr(
+    pub fn explicit_allowlist_ips(&self) -> Vec<std::net::IpAddr> {
+        let Some(allowed) = &self.permissions.allow_net else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in allowed {
+            let raw_host = if let Some(rest) = entry.strip_prefix('[') {
+                match rest.find(']') {
+                    Some(end) => &rest[..end],
+                    None => continue,
+                }
+            } else if entry.matches(':').count() == 1 {
+                entry.split(':').next().unwrap_or("")
+            } else {
+                entry.as_str()
+            };
+            if let Ok(parsed) = raw_host.parse::<std::net::IpAddr>() {
+                out.push(parsed);
+            }
+        }
+        out
+    }
+
+    pub fn resolve_and_validate_all_addrs(
         &self,
         host: &str,
         port: u16,
-    ) -> Result<std::net::SocketAddr, String> {
+    ) -> Result<Vec<std::net::SocketAddr>, String> {
         use std::net::ToSocketAddrs;
         let host_clean = host
             .strip_prefix('[')
@@ -1098,7 +1122,16 @@ impl VM {
                 }
             }
         }
-        Ok(addrs[0])
+        Ok(addrs)
+    }
+
+    pub fn resolve_and_validate_addr(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<std::net::SocketAddr, String> {
+        self.resolve_and_validate_all_addrs(host, port)
+            .map(|addrs| addrs[0])
     }
 
     pub fn check_host_port(&self, authority: &str) -> Result<(), String> {
@@ -1408,6 +1441,121 @@ impl VM {
             existing.push(part);
         }
         Ok(existing)
+    }
+
+    fn normalize_path_lexical(p: &Path, base: &Path) -> Option<Vec<String>> {
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base.join(p)
+        };
+        let mut out: Vec<String> = Vec::new();
+        for comp in full.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if out.is_empty() {
+                        return None;
+                    }
+                    if out.last().is_some_and(|s| s == "/" || s.ends_with(':')) {
+                        return None;
+                    }
+                    out.pop();
+                }
+                std::path::Component::Prefix(prefix) => {
+                    let key = match prefix.kind() {
+                        std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => {
+                            format!("{}:", (d as char).to_ascii_lowercase())
+                        }
+                        _ => prefix.as_os_str().to_string_lossy().into_owned(),
+                    };
+                    out.push(key);
+                }
+                std::path::Component::RootDir => {
+                    out.push("/".to_string());
+                }
+                std::path::Component::Normal(s) => {
+                    let text = s.to_string_lossy();
+                    #[cfg(windows)]
+                    out.push(text.to_lowercase());
+                    #[cfg(not(windows))]
+                    out.push(text.into_owned());
+                }
+            }
+        }
+        Some(out)
+    }
+
+    pub fn verify_final_disk_path_allowed(
+        &self,
+        final_path: &Path,
+        is_write: bool,
+        raw_input: &str,
+    ) -> Result<(), String> {
+        if self.permissions.allow_all {
+            return Ok(());
+        }
+        let (extra_roots, restrict_explicit) = if is_write {
+            (
+                &self.permissions.allow_write,
+                self.permissions.restrict_write_to_explicit_roots,
+            )
+        } else {
+            (
+                &self.permissions.allow_read,
+                self.permissions.restrict_read_to_explicit_roots,
+            )
+        };
+        if restrict_explicit && extra_roots.is_none() {
+            return Err("filesystem access is disabled inside this sandbox block".to_string());
+        }
+        if let Some(dirs) = extra_roots {
+            if dirs.is_empty() {
+                return Ok(());
+            }
+        }
+        let stripped = crate::modules::fs::strip_verbatim(final_path);
+        let cleaned = Path::new(stripped.as_ref());
+        let Some(final_lex) = Self::normalize_path_lexical(cleaned, &self.current_dir) else {
+            return Err(format!("path '{}' is outside the sandbox", raw_input));
+        };
+        if final_lex
+            .iter()
+            .any(|seg| seg.eq_ignore_ascii_case("__askcache__"))
+        {
+            return Err(
+                "path is outside the sandbox policy (internal cache '__askcache__' is protected)"
+                    .to_string(),
+            );
+        }
+        let mut allowed_roots = Vec::new();
+        if !restrict_explicit {
+            let root =
+                fs::canonicalize(&self.sandbox_root).map_err(|e| format!("sandbox root: {}", e))?;
+            if let Some(r) = Self::normalize_path_lexical(&root, &self.current_dir) {
+                allowed_roots.push(r);
+            }
+        }
+        if let Some(dirs) = extra_roots {
+            for dir in dirs {
+                let abs = if dir.is_absolute() {
+                    dir.to_path_buf()
+                } else {
+                    self.current_dir.join(dir)
+                };
+                if let Ok(allowed_root) = Self::canonicalize_existing_prefix(&abs) {
+                    if let Some(r) = Self::normalize_path_lexical(&allowed_root, &self.current_dir)
+                    {
+                        allowed_roots.push(r);
+                    }
+                }
+            }
+        }
+        if allowed_roots.iter().any(|r| final_lex.starts_with(r)) {
+            Ok(())
+        } else {
+            Err(format!("path '{}' is outside the sandbox", raw_input))
+        }
     }
 
     fn resolve_path_with_roots_from_internal(
@@ -1966,7 +2114,7 @@ impl VM {
             } else {
                 Vec::new()
             };
-            slots[fixed] = Value::List(Rc::new(RefCell::new(rest)));
+            slots[fixed] = Value::list(rest);
             set_arg_present(&mut arg_mask, &mut extra_arg_bits, fixed);
         }
 
@@ -2764,40 +2912,47 @@ impl VM {
                     }
                 }
                 Op::Div => {
-                    let line = chunk.lines[op_ip];
-                    let b = self.stack.pop().unwrap();
-                    let a = self.stack.pop().unwrap();
-                    let res = match (a, b) {
+                    let len = self.stack.len();
+                    match (&self.stack[len - 2], &self.stack[len - 1]) {
                         (Value::Int(_), Value::Int(0)) => {
+                            let line = chunk.lines[op_ip];
                             bail_vm!(format!("[line {}] Division by zero", line));
                         }
                         (Value::Int(x), Value::Int(y)) => {
-                            Value::Int(x.checked_div(y).unwrap_or(i64::MIN))
+                            let res = x.checked_div(*y).unwrap_or(i64::MIN);
+                            self.stack[len - 2] = Value::Int(res);
+                            self.stack.pop();
+                        }
+                        (Value::Float(_), Value::Float(y)) if *y == 0.0 => {
+                            let line = chunk.lines[op_ip];
+                            bail_vm!(format!("[line {}] Division by zero", line));
                         }
                         (Value::Float(x), Value::Float(y)) => {
-                            if y == 0.0 {
-                                bail_vm!(format!("[line {}] Division by zero", line));
-                            }
-                            Value::Float(x / y)
+                            self.stack[len - 2] = Value::Float(*x / *y);
+                            self.stack.pop();
                         }
-                        (Value::Int(x), Value::Float(y)) => {
-                            if y == 0.0 {
-                                bail_vm!(format!("[line {}] Division by zero", line));
-                            }
-                            Value::Float((x as f64) / y)
+                        _ => {
+                            let line = chunk.lines[op_ip];
+                            let b = self.stack.pop().unwrap();
+                            let a = self.stack.pop().unwrap();
+                            let res = match (a, b) {
+                                (Value::Int(x), Value::Float(y)) => {
+                                    if y == 0.0 {
+                                        bail_vm!(format!("[line {}] Division by zero", line));
+                                    }
+                                    Value::Float((x as f64) / y)
+                                }
+                                (Value::Float(x), Value::Int(y)) => {
+                                    if y == 0 {
+                                        bail_vm!(format!("[line {}] Division by zero", line));
+                                    }
+                                    Value::Float(x / (y as f64))
+                                }
+                                (l, r) => try_vm!(self.math_div_op(line, l, r)),
+                            };
+                            self.stack.push(res);
                         }
-                        (Value::Float(x), Value::Int(y)) => {
-                            if y == 0 {
-                                bail_vm!(format!("[line {}] Division by zero", line));
-                            }
-                            Value::Float(x / (y as f64))
-                        }
-                        (l, r) => {
-                            let res = try_vm!(self.math_div_op(line, l, r));
-                            res
-                        }
-                    };
-                    self.stack.push(res);
+                    }
                 }
                 Op::Mod => {
                     let len = self.stack.len();
@@ -3061,9 +3216,10 @@ impl VM {
                                 && closure_ref.captured_policy.is_none()
                                 && self.frames.len() < MAX_CALL_DEPTH =>
                         {
-                            let closure = match std::mem::replace(&mut self.stack[callee_idx], Value::Unit) {
-                                Value::Closure(ref c) => Rc::clone(c),
-                                _ => unreachable!(),
+                            let Value::Closure(closure) =
+                                std::mem::replace(&mut self.stack[callee_idx], Value::Unit)
+                            else {
+                                unreachable!()
                             };
                             let arg_mask = if argc_usize < 64 {
                                 (1u64 << argc_usize) - 1
@@ -3166,12 +3322,13 @@ impl VM {
                     let argc_usize = argc as usize;
                     let callee_idx = self.stack.len() - 1 - argc_usize;
                     let cur_fdepth = self.frames.len();
-                    let has_frame_defer = self
-                        .cleanup_stack
-                        .iter()
-                        .rev()
-                        .take_while(|e| e.frame_depth >= cur_fdepth)
-                        .any(|e| matches!(e.kind, CleanupKind::Defer(_)));
+                    let has_frame_defer = !self.cleanup_stack.is_empty()
+                        && self
+                            .cleanup_stack
+                            .iter()
+                            .rev()
+                            .take_while(|e| e.frame_depth >= cur_fdepth)
+                            .any(|e| matches!(e.kind, CleanupKind::Defer(_)));
                     if let Value::Closure(closure_ref) = &self.stack[callee_idx] {
                         let fixed_fast = closure_ref.proto.arity as usize == argc_usize
                             && !closure_ref.proto.is_variadic;
@@ -3180,9 +3337,10 @@ impl VM {
                             (_, None) => true,
                             (None, Some(_)) => false,
                         };
-                        let closure = match std::mem::replace(&mut self.stack[callee_idx], Value::Unit) {
-                            Value::Closure(ref c) => Rc::clone(c),
-                            _ => unreachable!(),
+                        let Value::Closure(closure) =
+                            std::mem::replace(&mut self.stack[callee_idx], Value::Unit)
+                        else {
+                            unreachable!()
                         };
                         if self.frames.len() < 16 || has_frame_defer {
                             if self.frames.len() >= MAX_CALL_DEPTH {
@@ -3206,8 +3364,12 @@ impl VM {
                             cur_base = callee_idx;
                             ip = 0;
                             proto_id = cur_closure.proto.ic_id;
-                            let new_depth = self.frames.len() + 1;
-                            self.push_closure_policy_if_needed(&closure, new_depth);
+                            let pushed_policy = closure.captured_policy.is_some();
+                            if pushed_policy {
+                                flush_vm_steps!();
+                                let new_depth = self.frames.len() + 1;
+                                self.push_closure_policy_if_needed(&closure, new_depth);
+                            }
                             self.frames.push(CallFrame {
                                 closure,
                                 ip: 0,
@@ -3223,7 +3385,9 @@ impl VM {
                                 let d = self.frames.len();
                                 self.push_profile_frame_cold(d);
                             }
-                            refresh_sync_limit!();
+                            if pushed_policy {
+                                refresh_sync_limit!();
+                            }
                         } else {
                             let line = chunk.lines[op_ip];
                             self.frames.last_mut().unwrap().ip = ip;
@@ -3259,6 +3423,7 @@ impl VM {
                             proto_id = cur_closure.proto.ic_id;
                             let cur_depth = self.frames.len();
                             if !same_policy {
+                                flush_vm_steps!();
                                 self.push_closure_policy_if_needed(&closure, cur_depth);
                             }
                             let frame = self.frames.last_mut().unwrap();
@@ -3274,7 +3439,9 @@ impl VM {
                                 let d = self.frames.len();
                                 self.push_profile_frame_cold(d);
                             }
-                            refresh_sync_limit!();
+                            if !same_policy {
+                                refresh_sync_limit!();
+                            }
                         }
                     } else {
                         let line = chunk.lines[op_ip];
@@ -3399,7 +3566,7 @@ impl VM {
                     try_vm!(self.charge_alloc(count.saturating_mul(std::mem::size_of::<Value>())));
                     let start = self.stack.len() - count;
                     let items = self.stack.drain(start..).collect::<Vec<_>>();
-                    self.stack.push(Value::List(Rc::new(RefCell::new(items))));
+                    self.stack.push(Value::list(items));
                 }
                 Op::MakeDict(count) => {
                     let line = chunk.lines[op_ip];
@@ -3761,25 +3928,19 @@ impl VM {
                 Op::CheckNeeds => {
                     flush_vm_steps!();
                     self.frames.last_mut().unwrap().ip = ip;
-                    let line = chunk.lines[op_ip];
-                    let caps = self.stack.pop().unwrap();
-                    try_vm!(native_check_needs(self, &[caps]).map_err(|e| format!("[line {}] {}", line, e)));
+                    try_vm!(self.cold_op_checked_builtin(0, chunk.lines[op_ip]));
                     refresh_sync_limit!();
                 }
                 Op::CloseResource => {
                     flush_vm_steps!();
                     self.frames.last_mut().unwrap().ip = ip;
-                    let line = chunk.lines[op_ip];
-                    let res = self.stack.pop().unwrap();
-                    try_vm!(native_close_resource(self, &[res]).map_err(|e| format!("[line {}] {}", line, e)));
+                    try_vm!(self.cold_op_checked_builtin(1, chunk.lines[op_ip]));
                     refresh_sync_limit!();
                 }
                 Op::SleepChecked => {
                     flush_vm_steps!();
                     self.frames.last_mut().unwrap().ip = ip;
-                    let line = chunk.lines[op_ip];
-                    let ms = self.stack.pop().unwrap();
-                    try_vm!(native_sleep_checked(self, &[ms]).map_err(|e| format!("[line {}] {}", line, e)));
+                    try_vm!(self.cold_op_checked_builtin(2, chunk.lines[op_ip]));
                     refresh_sync_limit!();
                 }
                 Op::EnterSandbox(scope_depth) => {
@@ -4592,7 +4753,7 @@ impl VM {
             field_names,
             field_index,
             field_defaults,
-            methods,
+            methods: methods.into_inner(),
         })));
     }
 
@@ -4830,7 +4991,7 @@ impl VM {
                 } else {
                     Vec::new()
                 };
-                Ok(Value::List(Rc::new(RefCell::new(sliced))))
+                Ok(Value::list(sliced))
             }
             Value::Str(text) => {
                 let char_len = text.chars().count();
@@ -5053,8 +5214,20 @@ impl VM {
         self.stack.push(Value::Module(Rc::new(ModuleData {
             ic_id: crate::bytecode::next_ic_id(),
             name: mod_name,
-            exports: Rc::new(RefCell::new(exports)),
+            exports: Rc::new(RefCell::new(exports.into_inner())),
         })));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cold_op_checked_builtin(&mut self, kind: u8, line: usize) -> Result<(), String> {
+        let arg = self.stack.pop().unwrap();
+        let res = match kind {
+            0 => native_check_needs(self, &[arg]),
+            1 => native_close_resource(self, &[arg]),
+            _ => native_sleep_checked(self, &[arg]),
+        };
+        res.map(|_| ()).map_err(|e| format!("[line {}] {}", line, e))
     }
 
     #[cold]
@@ -5129,7 +5302,7 @@ impl VM {
                 combined.extend(x_ref.iter().cloned());
                 combined.extend(y_ref.iter().cloned());
                 drop((x_ref, y_ref));
-                Value::List(Rc::new(RefCell::new(combined)))
+                Value::list(combined)
             }
             (Value::Vec2(x1, y1), Value::Vec2(x2, y2)) => Value::Vec2(x1 + x2, y1 + y2),
             (Value::Vec3(a), Value::Vec3(b)) => {
@@ -5164,7 +5337,7 @@ impl VM {
         self.charge_work((count / 16).max(1) as u64)?;
         let chars: Vec<Value> = s.chars().map(|c| Value::from_str(c.to_string())).collect();
         let len = chars.len() as i64;
-        Ok((Some(Value::List(Rc::new(RefCell::new(chars)))), 0, len))
+        Ok((Some(Value::list(chars)), 0, len))
     }
 
     fn materialize_set_iter(
@@ -5175,7 +5348,7 @@ impl VM {
         self.charge_alloc(len.saturating_mul(std::mem::size_of::<Value>()))?;
         let items = s.borrow().items.clone();
         Ok((
-            Some(Value::List(Rc::new(RefCell::new(items)))),
+            Some(Value::list(items)),
             0,
             len as i64,
         ))
@@ -7105,7 +7278,7 @@ fn collect_iterable_inner(
         Value::List(l) => {
             let len = l.borrow().len();
             vm.charge_alloc(len.saturating_mul(std::mem::size_of::<Value>()))?;
-            Ok(l.borrow().clone())
+            Ok(l.borrow().0.clone())
         }
         Value::Set(s) => {
             let len = s.borrow().items.len();
@@ -7173,7 +7346,7 @@ fn native_map(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         }
         out.push(vm.call_value(func.clone(), &[item])?);
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn native_filter(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -7192,7 +7365,7 @@ fn native_filter(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             out.push(item);
         }
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn native_reduce(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -7301,7 +7474,7 @@ fn native_keys(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             let mut keys: Vec<String> = d.borrow().keys().cloned().collect();
             keys.sort();
             let list: Vec<Value> = keys.into_iter().map(Value::from_str).collect();
-            Ok(Value::List(Rc::new(RefCell::new(list))))
+            Ok(Value::list(list))
         }
         other => Err(format!(
             "keys() expects a dict, got '{}'",
@@ -7322,7 +7495,7 @@ fn native_values(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
             let list: Vec<Value> = keys.into_iter().map(|k| map[k].clone()).collect();
-            Ok(Value::List(Rc::new(RefCell::new(list))))
+            Ok(Value::list(list))
         }
         other => Err(format!(
             "values() expects a dict, got '{}'",
@@ -7355,13 +7528,13 @@ fn native_entries(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             let list: Vec<Value> = keys
                 .into_iter()
                 .map(|k| {
-                    Value::List(Rc::new(RefCell::new(vec![
+                    Value::list(vec![
                         Value::from_str(k.clone()),
                         map[k].clone(),
-                    ])))
+                    ])
                 })
                 .collect();
-            Ok(Value::List(Rc::new(RefCell::new(list))))
+            Ok(Value::list(list))
         }
         other => Err(format!(
             "entries() expects a dict, got '{}'",
@@ -7422,7 +7595,7 @@ fn native_sort(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     vm.charge_alloc(item_count.saturating_mul(std::mem::size_of::<Value>()))?;
     let log2 = (usize::BITS - item_count.max(1).leading_zeros()) as u64;
     vm.charge_work(((item_count as u64).saturating_mul(log2) / 32).max(1))?;
-    let mut items = list.borrow().clone();
+    let mut items = list.borrow().0.clone();
     if items.len() > 1 {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum SortKind {
@@ -7458,7 +7631,7 @@ fn native_sort(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             compare_order_values(a, b, "sort").unwrap_or(std::cmp::Ordering::Equal)
         });
     }
-    Ok(Value::List(Rc::new(RefCell::new(items))))
+    Ok(Value::list(items))
 }
 
 fn compare_order_values(a: &Value, b: &Value, ctx: &str) -> Result<std::cmp::Ordering, String> {
@@ -7491,9 +7664,9 @@ fn native_reverse(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         Value::List(l) => {
             let count = l.borrow().len();
             vm.charge_alloc(count.saturating_mul(std::mem::size_of::<Value>()))?;
-            let mut items = l.borrow().clone();
+            let mut items = l.borrow().0.clone();
             items.reverse();
-            Ok(Value::List(Rc::new(RefCell::new(items))))
+            Ok(Value::list(items))
         }
         Value::Str(s) => {
             vm.charge_alloc(s.len())?;
@@ -7517,35 +7690,12 @@ fn native_has(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     }
 }
 
-fn native_read_line(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+fn read_line_impl(vm: &mut VM, args: &[Value], fn_name: &str) -> Result<Value, String> {
     use std::io::{BufRead, Read};
     if !args.is_empty() {
         return Err(format!(
-            "read_line() expects 0 arguments, got {}",
-            args.len()
-        ));
-    }
-    const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
-    let stdin = io::stdin();
-    let mut handle = stdin.lock().take((MAX_LINE_BYTES + 1) as u64);
-    let mut buf = Vec::new();
-    handle
-        .read_until(b'\n', &mut buf)
-        .map_err(|e| format!("Failed to read line: {}", e))?;
-    if buf.len() > MAX_LINE_BYTES {
-        return Err("read_line(): line exceeds 16 MiB limit".to_string());
-    }
-    vm.charge_io(buf.len())?;
-    vm.charge_alloc(buf.len())?;
-    let input = String::from_utf8_lossy(&buf);
-    Ok(Value::from_str(input.trim_end_matches(&['\r', '\n'][..])))
-}
-
-fn native_read_line_opt(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
-    use std::io::{BufRead, Read};
-    if !args.is_empty() {
-        return Err(format!(
-            "read_line_opt() expects 0 arguments, got {}",
+            "{}() expects 0 arguments, got {}",
+            fn_name,
             args.len()
         ));
     }
@@ -7560,12 +7710,20 @@ fn native_read_line_opt(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Ok(Value::Unit);
     }
     if buf.len() > MAX_LINE_BYTES {
-        return Err("read_line_opt(): line exceeds 16 MiB limit".to_string());
+        return Err(format!("{}(): line exceeds 16 MiB limit", fn_name));
     }
     vm.charge_io(buf.len())?;
     vm.charge_alloc(buf.len())?;
     let input = String::from_utf8_lossy(&buf);
     Ok(Value::from_str(input.trim_end_matches(&['\r', '\n'][..])))
+}
+
+fn native_read_line(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    read_line_impl(vm, args, "read_line")
+}
+
+fn native_read_line_opt(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    read_line_impl(vm, args, "read_line_opt")
 }
 
 fn native_stdin_read_all(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -7633,9 +7791,9 @@ fn native_enumerate(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let out: Vec<Value> = items
         .into_iter()
         .enumerate()
-        .map(|(i, v)| Value::List(Rc::new(RefCell::new(vec![Value::Int(i as i64), v]))))
+        .map(|(i, v)| Value::list(vec![Value::Int(i as i64), v]))
         .collect();
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn native_zip(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -7649,9 +7807,9 @@ fn native_zip(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let out: Vec<Value> = a
         .into_iter()
         .zip(b)
-        .map(|(x, y)| Value::List(Rc::new(RefCell::new(vec![x, y]))))
+        .map(|(x, y)| Value::list(vec![x, y]))
         .collect();
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn native_take(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -7668,19 +7826,19 @@ fn native_take(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     match &args[0] {
         Value::Range(r) => {
             if r.end <= r.start || n == 0 {
-                return Ok(Value::List(Rc::new(RefCell::new(Vec::new()))));
+                return Ok(Value::list(Vec::new()));
             }
             let max_end = (r.start as i128 + n as i128).min(r.end as i128) as i64;
             let count = (max_end as i128 - r.start as i128).max(0) as usize;
             vm.charge_alloc(count.saturating_mul(std::mem::size_of::<Value>()))?;
             let out: Vec<Value> = (r.start..max_end).map(Value::Int).collect();
-            Ok(Value::List(Rc::new(RefCell::new(out))))
+            Ok(Value::list(out))
         }
         Value::List(l) => {
             let take_n = l.borrow().len().min(n);
             vm.charge_alloc(take_n.saturating_mul(std::mem::size_of::<Value>()))?;
             let out: Vec<Value> = l.borrow().iter().take(n).cloned().collect();
-            Ok(Value::List(Rc::new(RefCell::new(out))))
+            Ok(Value::list(out))
         }
         Value::Bytes(b) => {
             let take_n = b.len().min(n);
@@ -7711,7 +7869,7 @@ fn native_skip(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             let rem = l.borrow().len().saturating_sub(n);
             vm.charge_alloc(rem.saturating_mul(std::mem::size_of::<Value>()))?;
             let out: Vec<Value> = l.borrow().iter().skip(n).cloned().collect();
-            Ok(Value::List(Rc::new(RefCell::new(out))))
+            Ok(Value::list(out))
         }
         Value::Bytes(b) => {
             let start = n.min(b.len());
@@ -8124,10 +8282,10 @@ pub(crate) fn native_partition(vm: &mut VM, args: &[Value]) -> Result<Value, Str
             no.push(item);
         }
     }
-    Ok(Value::List(Rc::new(RefCell::new(vec![
-        Value::List(Rc::new(RefCell::new(yes))),
-        Value::List(Rc::new(RefCell::new(no))),
-    ]))))
+    Ok(Value::list(vec![
+        Value::list(yes),
+        Value::list(no),
+    ]))
 }
 
 pub(crate) fn native_flat_map(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -8183,7 +8341,7 @@ pub(crate) fn native_flat_map(vm: &mut VM, args: &[Value]) -> Result<Value, Stri
             }
         }
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 pub(crate) fn native_take_while(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -8209,7 +8367,7 @@ pub(crate) fn native_take_while(vm: &mut VM, args: &[Value]) -> Result<Value, St
             break;
         }
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 pub(crate) fn native_drop_while(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -8238,7 +8396,7 @@ pub(crate) fn native_drop_while(vm: &mut VM, args: &[Value]) -> Result<Value, St
         }
         out.push(item);
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 pub(crate) fn native_zip_longest(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -8257,9 +8415,9 @@ pub(crate) fn native_zip_longest(vm: &mut VM, args: &[Value]) -> Result<Value, S
     for i in 0..len {
         let va = a.get(i).cloned().unwrap_or_else(|| fill.clone());
         let vb = b.get(i).cloned().unwrap_or_else(|| fill.clone());
-        out.push(Value::List(Rc::new(RefCell::new(vec![va, vb]))));
+        out.push(Value::list(vec![va, vb]));
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn extremum_by_impl(
@@ -8413,14 +8571,14 @@ fn native_tag_eval(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
                     query.push('?');
                 }
             }
-            let params_vec = values.clone();
+            let params_vec = values.0.clone();
             drop((parts, values, labels));
             vm.charge_alloc(query.len() + params_vec.len() * std::mem::size_of::<Value>() + 64)?;
             let mut map = new_dict_with_capacity(2);
             map.insert("query".to_string(), Value::from_str(query));
             map.insert(
                 "params".to_string(),
-                Value::List(Rc::new(RefCell::new(params_vec))),
+                Value::list(params_vec),
             );
             Ok(Value::dict(map))
         }
@@ -8669,7 +8827,7 @@ fn native_unique(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             out.push(item);
         }
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn native_flatten(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -8705,7 +8863,7 @@ fn native_flatten(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             }
         }
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn native_chunk(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -8720,9 +8878,9 @@ fn native_chunk(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     vm.charge_alloc(items.len().saturating_mul(std::mem::size_of::<Value>()))?;
     let out: Vec<Value> = items
         .chunks(size)
-        .map(|c| Value::List(Rc::new(RefCell::new(c.to_vec()))))
+        .map(|c| Value::list(c.to_vec()))
         .collect();
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn native_sum(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -8986,7 +9144,7 @@ fn method_str_chars(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     vm.charge_alloc(count.saturating_mul(std::mem::size_of::<Value>().saturating_add(24)))?;
     vm.charge_work((count / 16).max(1) as u64)?;
     let list: Vec<Value> = s.chars().map(|c| Value::from_str(c.to_string())).collect();
-    Ok(Value::List(Rc::new(RefCell::new(list))))
+    Ok(Value::list(list))
 }
 
 fn method_list_clear(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -9029,7 +9187,7 @@ fn method_bytes_to_list(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     vm.charge_alloc(b.len().saturating_mul(std::mem::size_of::<Value>()))?;
     vm.charge_work((b.len() / 64).max(1) as u64)?;
     let out: Vec<Value> = b.iter().map(|&x| Value::Int(x as i64)).collect();
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn method_bytes_to_utf8(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -9101,7 +9259,7 @@ fn method_set_to_list(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     };
     let items = s.borrow().items.clone();
     vm.charge_alloc(items.len().saturating_mul(std::mem::size_of::<Value>()))?;
-    Ok(Value::List(Rc::new(RefCell::new(items))))
+    Ok(Value::list(items))
 }
 
 fn expect_other_set<'a>(v: &'a Value, method: &str) -> Result<&'a Rc<RefCell<AskaneSet>>, String> {
@@ -9250,7 +9408,7 @@ fn method_range_to_list(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("range.to_list() expects 0 arguments".to_string());
     }
     let items = collect_iterable(vm, &args[0], "range.to_list")?;
-    Ok(Value::List(Rc::new(RefCell::new(items))))
+    Ok(Value::list(items))
 }
 
 fn method_range_contains(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {

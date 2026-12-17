@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::modules::build_module;
@@ -193,7 +192,7 @@ fn bin_pack(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let parsed = parse_format(fmt)?;
     let vals = if args.len() == 2 && matches!(&args[1], Value::List(_)) {
         if let Value::List(l) = &args[1] {
-            l.borrow().clone()
+            l.borrow().0.clone()
         } else {
             unreachable!()
         }
@@ -400,7 +399,7 @@ fn bin_unpack(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             out.push(val);
         }
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn read_n<const N: usize>(args: &[Value], ctx: &str) -> Result<[u8; N], String> {

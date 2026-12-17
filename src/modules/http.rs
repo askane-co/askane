@@ -14,15 +14,80 @@ pub fn module() -> Value {
     )
 }
 
+pub(crate) fn ip_matches_allowlist(ip: std::net::IpAddr, allowlist: &[std::net::IpAddr]) -> bool {
+    let target_v4 = match ip {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    for &allowed in allowlist {
+        if allowed == ip {
+            return true;
+        }
+        if let Some(tv4) = target_v4 {
+            let allowed_v4 = match allowed {
+                std::net::IpAddr::V4(v4) => Some(v4),
+                std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+            };
+            if allowed_v4 == Some(tv4) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn validate_winhttp_resolved_ip_str(
+    raw: &str,
+    allow_all: bool,
+    explicit_allow_ips: &[std::net::IpAddr],
+    pinned_ips: &[std::net::IpAddr],
+    host_is_ip_literal: bool,
+) -> Result<std::net::IpAddr, String> {
+    let trimmed = raw.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let ip_part = unbracketed.split('%').next().unwrap_or(unbracketed);
+    let ip = ip_part
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| format!("WinHTTP returned unparseable resolved IP '{}'", raw))?;
+    if !allow_all {
+        if crate::vm::VM::is_forbidden_ip(ip) && !ip_matches_allowlist(ip, explicit_allow_ips) {
+            return Err(format!(
+                "Network access to private/loopback/link-local address '{}' is blocked by WinHTTP DNS pinning (pass --allow-net={} or --unsafe)",
+                ip, ip
+            ));
+        }
+        if host_is_ip_literal && !pinned_ips.is_empty() && !ip_matches_allowlist(ip, pinned_ips) {
+            return Err(format!(
+                "WinHTTP resolved address '{}' does not match pinned host IP",
+                ip
+            ));
+        }
+    }
+    Ok(ip)
+}
+
 #[cfg(windows)]
 mod winhttp {
     use std::ffi::c_void;
+    use std::net::IpAddr;
 
     use crate::value::{Value, new_dict_with_capacity};
 
     pub type HInternet = *mut c_void;
 
+    type WinHttpStatusCallback = unsafe extern "system" fn(
+        h_internet: HInternet,
+        dw_context: usize,
+        dw_internet_status: u32,
+        lpv_status_information: *const c_void,
+        dw_status_information_length: u32,
+    );
+
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+    const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
@@ -30,6 +95,67 @@ mod winhttp {
     const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
     const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x0000_0800;
     const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x0000_2000;
+    const WINHTTP_CALLBACK_STATUS_NAME_RESOLVED: u32 = 0x0000_0002;
+    const WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER: u32 = 0x0000_0004;
+    const WINHTTP_CALLBACK_STATUS_REDIRECT: u32 = 0x0000_4000;
+    const WINHTTP_CALLBACK_FLAG_DNS_PINNING: u32 =
+        WINHTTP_CALLBACK_STATUS_NAME_RESOLVED
+            | WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER
+            | WINHTTP_CALLBACK_STATUS_REDIRECT;
+
+    struct WinHttpPinContext {
+        allow_all: bool,
+        explicit_allow_ips: Vec<IpAddr>,
+        pinned_ips: Vec<IpAddr>,
+        host_is_ip_literal: bool,
+        reject_reason: Option<String>,
+    }
+
+    unsafe extern "system" fn winhttp_pin_callback(
+        _h_internet: HInternet,
+        dw_context: usize,
+        dw_internet_status: u32,
+        lpv_status_information: *const c_void,
+        dw_status_information_length: u32,
+    ) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if dw_context == 0 {
+                return;
+            }
+            let ctx = unsafe { &mut *(dw_context as *mut WinHttpPinContext) };
+            if ctx.reject_reason.is_some() {
+                return;
+            }
+            if dw_internet_status == WINHTTP_CALLBACK_STATUS_REDIRECT {
+                if !ctx.allow_all {
+                    ctx.reject_reason = Some("WinHTTP unexpected redirect blocked in sandbox".to_string());
+                }
+                return;
+            }
+            if dw_internet_status != WINHTTP_CALLBACK_STATUS_NAME_RESOLVED
+                && dw_internet_status != WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER
+            {
+                return;
+            }
+            if lpv_status_information.is_null() {
+                ctx.reject_reason = Some("WinHTTP missing resolved IP string".to_string());
+                return;
+            }
+            let max_u16 = (dw_status_information_length as usize).clamp(1, 128);
+            let slice = unsafe { std::slice::from_raw_parts(lpv_status_information as *const u16, max_u16) };
+            let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let ip_str = String::from_utf16_lossy(&slice[..nul_pos]);
+            if let Err(err) = super::validate_winhttp_resolved_ip_str(
+                &ip_str,
+                ctx.allow_all,
+                &ctx.explicit_allow_ips,
+                &ctx.pinned_ips,
+                ctx.host_is_ip_literal,
+            ) {
+                ctx.reject_reason = Some(err);
+            }
+        }));
+    }
 
     #[link(name = "winhttp")]
     unsafe extern "system" {
@@ -97,6 +223,12 @@ mod winhttp {
             buffer: *const c_void,
             length: u32,
         ) -> i32;
+        fn WinHttpSetStatusCallback(
+            hInternet: HInternet,
+            lpfnInternetCallback: Option<WinHttpStatusCallback>,
+            dwNotificationFlags: u32,
+            dwReserved: usize,
+        ) -> *const c_void;
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -117,11 +249,25 @@ mod winhttp {
         {
             return Err("HTTP request size limit exceeded".to_string());
         }
-        let _ = vm.resolve_and_validate_addr(&parsed.host, parsed.port)?;
+        let addrs = vm.resolve_and_validate_all_addrs(&parsed.host, parsed.port)?;
+        let pinned_ips: Vec<IpAddr> = addrs.into_iter().map(|a| a.ip()).collect();
+        let host_clean = parsed
+            .host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&parsed.host);
+        let host_is_ip_literal = host_clean.parse::<IpAddr>().is_ok();
+        let mut pin_ctx = WinHttpPinContext {
+            allow_all: !vm.is_sandboxed(),
+            explicit_allow_ips: vm.explicit_allowlist_ips(),
+            pinned_ips,
+            host_is_ip_literal,
+            reject_reason: None,
+        };
         if let Some(b) = body {
             vm.charge_io(b.len())?;
         }
-        let agent = to_wide("Askane/0.20");
+        let agent = to_wide("Askane/0.21");
         let host_w = to_wide(&parsed.host);
         let method_w = to_wide(method);
         let path_w = to_wide(&parsed.path);
@@ -133,11 +279,16 @@ mod winhttp {
         let connect_ms = rem_ms.map(|r| r.min(5000).min(req_cap).max(1)).unwrap_or(5000.min(req_cap)) as i32;
         let send_ms = rem_ms.map(|r| r.min(req_cap).max(1)).unwrap_or(req_cap) as i32;
         let recv_ms = rem_ms.map(|r| r.min(req_cap).max(1)).unwrap_or(req_cap) as i32;
+        let access_type = if vm.is_sandboxed() {
+            WINHTTP_ACCESS_TYPE_NO_PROXY
+        } else {
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
+        };
 
         unsafe {
             let session = WinHttpOpen(
                 agent.as_ptr(),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                access_type,
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
@@ -200,6 +351,12 @@ mod winhttp {
                 WinHttpCloseHandle(session);
                 return Err("Could not configure HTTP security policy".to_string());
             }
+            let _ = WinHttpSetStatusCallback(
+                req,
+                Some(winhttp_pin_callback),
+                WINHTTP_CALLBACK_FLAG_DNS_PINNING,
+                0,
+            );
 
             let (hdr_ptr, hdr_len) = match &headers_w {
                 Some(h) => (h.as_ptr(), (h.len() - 1) as u32),
@@ -210,8 +367,29 @@ mod winhttp {
                 _ => (std::ptr::null(), 0),
             };
 
-            let sent = WinHttpSendRequest(req, hdr_ptr, hdr_len, body_ptr, body_len, body_len, 0);
-            if sent == 0 || WinHttpReceiveResponse(req, std::ptr::null_mut()) == 0 {
+            let ctx_ptr = (&mut pin_ctx as *mut WinHttpPinContext) as usize;
+            let sent = WinHttpSendRequest(
+                req,
+                hdr_ptr,
+                hdr_len,
+                body_ptr,
+                body_len,
+                body_len,
+                ctx_ptr,
+            );
+            let recv_ok = if sent != 0 && pin_ctx.reject_reason.is_none() {
+                WinHttpReceiveResponse(req, std::ptr::null_mut()) != 0
+            } else {
+                false
+            };
+            let _ = WinHttpSetStatusCallback(req, None, 0, 0);
+            if let Some(reason) = pin_ctx.reject_reason.take() {
+                WinHttpCloseHandle(req);
+                WinHttpCloseHandle(connect);
+                WinHttpCloseHandle(session);
+                return Err(reason);
+            }
+            if sent == 0 || !recv_ok {
                 WinHttpCloseHandle(req);
                 WinHttpCloseHandle(connect);
                 WinHttpCloseHandle(session);

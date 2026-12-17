@@ -1,7 +1,5 @@
-use std::cell::RefCell;
 use std::env;
 use std::process;
-use std::rc::Rc;
 
 use crate::modules::build_module;
 use crate::value::Value;
@@ -139,5 +137,5 @@ fn os_args(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         Some(args) => args.iter().cloned().map(Value::from_str).collect(),
         None => env::args().map(Value::from_str).collect(),
     };
-    Ok(Value::List(Rc::new(RefCell::new(list))))
+    Ok(Value::list(list))
 }

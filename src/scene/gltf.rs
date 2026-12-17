@@ -26,7 +26,7 @@ fn as_list<'a>(v: &'a Value, ctx: &str) -> Result<std::cell::Ref<'a, Vec<Value>>
     let Value::List(l) = v else {
         return Err(format!("E_MESH_CORRUPT: {} expected array", ctx));
     };
-    Ok(l.borrow())
+    Ok(std::cell::Ref::map(l.borrow(), |v| &v.0))
 }
 
 fn val_usize(v: &Value, ctx: &str) -> Result<usize, String> {

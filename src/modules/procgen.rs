@@ -653,7 +653,7 @@ fn pg_cellular(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let mut dict = new_dict_with_capacity(3);
     dict.insert("width".to_string(), Value::Int(w as i64));
     dict.insert("height".to_string(), Value::Int(h as i64));
-    dict.insert("cells".to_string(), Value::List(Rc::new(RefCell::new(cells))));
+    dict.insert("cells".to_string(), Value::list(cells));
     Ok(Value::dict(dict))
 }
 
@@ -728,12 +728,12 @@ fn pg_scatter(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let vals: Vec<Value> = pts
         .into_iter()
         .map(|[px, py]| {
-            Value::List(Rc::new(RefCell::new(vec![
+            Value::list(vec![
                 Value::Float(px),
                 Value::Float(py),
-            ])))
+            ])
         })
         .collect();
-    Ok(Value::List(Rc::new(RefCell::new(vals))))
+    Ok(Value::list(vals))
 }
 

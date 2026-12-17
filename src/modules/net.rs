@@ -67,7 +67,7 @@ fn make_def(name: &str, methods_spec: &[(&'static str, NativeFnPtr)]) -> Rc<Stru
         field_names,
         field_index,
         field_defaults: vec![None],
-        methods,
+        methods: methods.into_inner(),
     })
 }
 

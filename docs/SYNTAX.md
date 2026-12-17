@@ -1,4 +1,4 @@
-# Askane Language Specification (v0.20.1)
+# Askane Language Specification (v0.21.0)
 
 ## 1. Types
 - `int`: 64-bit signed integer (`42`, `-7`)
@@ -15,7 +15,7 @@
 - `fn`: closure or native function
 - `module`: built-in or imported `.ask` namespace
 - `unit`: empty / null-like value (`unit`, `()`)
-- Runtime typed resources & media handles: `Buffer`, `Image`, `Texture`, `Atlas`, `Sound`, `Music`, `Voice`, `Bus`, `KvStore`, `TcpListener`, `TcpStream`, `UdpSocket`, `WsListener`, `WsConn`, `Channel`, `TaskHandle`, `Signal`.
+- Runtime typed resources & media handles: `Buffer`, `Image`, `Texture`, `Atlas`, `Mesh`, `Sound`, `Music`, `Voice`, `Bus`, `KvStore`, `TcpListener`, `TcpStream`, `UdpSocket`, `WsListener`, `WsConn`, `Channel`, `TaskHandle`, `Signal`.
 
 Truthiness: `false`, `unit`, `0`, `0.0`, `NaN`, `""`, `b""`, `[]`, `#{}` and empty `set()` are falsy; all other values are truthy.
 
@@ -105,5 +105,6 @@ By default scripts run in sandbox mode:
 - `fs` is restricted to the script directory (`..`, ADS, device names, UNC/mixed slashes, `.ask`/`.askc`/`.askas`/`.askpak` writes, `__askcache__` access, and symlinks/NTFS reparse points are blocked).
 - Packaged `ASKANE-PAK` bundles default to `--bundle-mode=hermetic` VFS isolation and verify an EOF SHA-256 hash (`--bundle-mode=overlay` opts into disk overrides).
 - Static `needs <cap>;` contracts check required privileges up front; `sandbox(...) { ... }` strictly narrows permissions inside nested scopes.
-- `http`, `net`, `ws`, `audio` mixer, `sys.env`, `clipboard`, `input`, `process`, and `mem` are denied unless enabled (`--allow-net`, `--allow-read`, `--allow-write`, `--allow-audio`, `--allow-env`, `--allow-args`, `--allow-clipboard`, `--allow-input`, `--allow-exec`, or `--unsafe`). Explicitly passing `-- <script args...>` enables `sys.args()`/`os.args()` for those args, and `sys.exit([code])` unwinds cleanly in CLI scripts. Under `--allow-net`, SSRF checks block loopback/private/link-local IPs unless explicitly allowlisted by IP.
+- `http`, `net`, `ws`, `audio` mixer, `sys.env`, `clipboard`, `input`, `process`, and `mem` are denied unless enabled (`--allow-net`, `--allow-read`, `--allow-write`, `--allow-audio`, `--allow-env`, `--allow-args`, `--allow-clipboard`, `--allow-input`, `--allow-exec`, or `--unsafe`). Explicitly passing `-- <script args...>` enables `sys.args()`/`os.args()` for those args, `sys.exit([code])` unwinds cleanly in CLI scripts, and `--os-sandbox` isolates execution in a hardened worker process (Windows Low Integrity / Linux `no_new_privs`). Under `--allow-net`, SSRF checks block loopback/private/link-local IPs unless explicitly allowlisted by IP.
+- `read_line()` returns `unit` (`()`) at EOF; `term.*` disables ANSI styling automatically when stdout is not a TTY; compressed audio decoding (`FLAC`/`MP3`/`OGG`) requires `audio.load(src, #{ compressed: true })` and is blocked under `--deterministic` (`E_AUDIO_NONDET`).
 - Default sandbox limits: 10,000,000 instructions (`--max-steps=N`), 30,000 ms wall-clock deadline (`--timeout=MS`), and metered allocations (`--max-mem=MB`).

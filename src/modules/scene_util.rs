@@ -69,7 +69,7 @@ pub(crate) fn make_handle_def(
         field_names,
         field_index,
         field_defaults,
-        methods: method_map,
+        methods: method_map.into_inner(),
     })
 }
 

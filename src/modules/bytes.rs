@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::modules::build_module;
@@ -110,7 +109,7 @@ fn bytes_to_list(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     vm.charge_alloc(raw.len().saturating_mul(std::mem::size_of::<Value>()))?;
     vm.charge_work((raw.len() as u64) / 64 + 1)?;
     let out: Vec<Value> = raw.iter().map(|&b| Value::Int(b as i64)).collect();
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn bytes_zeros(vm: &mut VM, args: &[Value]) -> Result<Value, String> {

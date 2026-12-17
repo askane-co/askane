@@ -64,7 +64,7 @@ fn make_kv_struct_def() -> Rc<StructDef> {
         field_names,
         field_index,
         field_defaults: vec![None],
-        methods,
+        methods: methods.into_inner(),
     })
 }
 
@@ -272,7 +272,7 @@ fn decode_value(data: &[u8], pos: &mut usize, depth: usize) -> Result<Value, Str
             for _ in 0..count {
                 items.push(decode_value(data, pos, depth + 1)?);
             }
-            Ok(Value::List(Rc::new(RefCell::new(items))))
+            Ok(Value::list(items))
         }
         7 => {
             let count = read_u32_le(data, pos)? as usize;
@@ -541,7 +541,7 @@ fn kv_keys(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
                 .saturating_mul(std::mem::size_of::<Value>() + 24),
         )?;
         let keys: Vec<Value> = store.map.keys().cloned().map(Value::from_str).collect();
-        Ok(Value::List(Rc::new(RefCell::new(keys))))
+        Ok(Value::list(keys))
     })
 }
 

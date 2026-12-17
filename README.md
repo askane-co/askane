@@ -3,7 +3,7 @@
 
   <h1>
     <img src="docs/logo.png" alt="Askane Logo" width="38" height="38" align="absmiddle" />
-    &nbsp;Askane (v0.20.1)
+    &nbsp;Askane (v0.21.0)
   </h1>
 
   <p>
@@ -59,7 +59,7 @@
 
 **Fastest way (Windows, no Rust required):**
 
-1. [Download `askane.exe` (7.5 MiB single binary)](https://github.com/askane-co/askane/releases/latest/download/askane.exe) from the [latest release](https://github.com/askane-co/askane/releases/latest).
+1. [Download `askane.exe` (~6.1 MiB single binary)](https://github.com/askane-co/askane/releases/latest/download/askane.exe) from the [latest release](https://github.com/askane-co/askane/releases/latest).
 2. Launch the **Askane Studio v2** GUI editor, open the REPL, or associate `.ask` files for 1-click launch:
 
 ```powershell
@@ -92,7 +92,8 @@ Everything in the repository is organized for one-click browsing:
 | `docs/` | Full language specification ([`SYNTAX.md`](docs/SYNTAX.md)) & visual assets | [Browse docs](docs/README.md) |
 | `src/` | Compiler, bytecode VM, Studio v2 GUI, and 63 zero-crate stdlib modules | [Codebase tour](src/README.md) |
 | `bench/` | 5-suite benchmark comparing Askane VM against Python and Node.js | [Benchmark suite](bench/README.md) |
-| `ROADMAP.md` | Released history through `0.20.1` and upcoming `0.21.0` (rasterizer, fonts) -> `0.22.0` (`gfx3d`) plan | [View roadmap](ROADMAP.md) |
+| `ROADMAP.md` | Released history through `0.21.0` and upcoming `0.22.0` (`gfx3d`) plan | [View roadmap](ROADMAP.md) |
+| `CHANGELOG.md` | Release changelog, compatibility notes & platform support matrix | [View changelog](CHANGELOG.md) |
 | `SECURITY_AUDIT.md` | Sandbox threat model, capability flags, and security findings | [Read audit](SECURITY_AUDIT.md) |
 | `SECURITY.md` | Vulnerability reporting policy, supported versions & security scope | [Security policy](SECURITY.md) |
 | `TERMS.md` | Acceptable use, sandbox boundaries, zero telemetry & sponsorship terms (EN/RU) | [Read terms](TERMS.md) |
@@ -102,8 +103,8 @@ Everything in the repository is organized for one-click browsing:
 
 - **Single standalone binary**: lexer, AST parser, bytecode compiler, fast 16-byte `Value` / `TypedBuffer` stack VM (`execute_fast`) with `BudgetCore` metering, and 63 standard modules in pure Rust with zero Cargo dependencies.
 - **Expression-first syntax**: `{ ... }` blocks, `if`/`else`, `match`, pipelines (`|>`, `|?>`, `|*>`, `|>=`, `_`), inline `recover`, tagged templates (`log"..."`, `sql"..."`), `struct`, `set`, `bytes`, and built-in `spec` tests.
-- **Media, 2D/3D assets & HAL**: built-in image codecs (`PNG`/`BMP`/`TGA`/`QOI`/`GIF`/`JPEG`), multi-channel `audio` mixer, `.obj`/`.gltf` `mesh`, `tiled`, `terrain`, `nav`, `lighting`, `postfx`, and `scene` loop, backed by Windows (Win32/WinHTTP/waveOut) and Linux (X11/OpenSSL/ALSA) HAL backends.
-- **Sandbox, contracts & bundles**: default-deny permissions for network (with private/loopback SSRF blocking unless explicitly allowlisted), canonicalized filesystem outside root (blocking NTFS junction/symlink escapes), multi-channel audio, env, args, clipboard, global input, and process execution, plus `needs` declarations, `sandbox { ... }` privilege and hook attenuation, opaque handle IDs, and SHA-256 hashed `ASKANE-PAK` single-file bundles (`--bundle`, `--embed`, `--bundle-mode=hermetic|overlay`).
+- **Media, 2D/3D assets, rasterizer & HAL**: built-in image codecs (`PNG`/`BMP`/`TGA`/`QOI`/`GIF`/`JPEG`), software 3D triangle rasterizer (`gfx.triangle*`, `gfx.draw_mesh`, `mesh.create`), zero-crate TrueType `.ttf` rasterizer (`gfx.font_load_ttf`), multi-channel `audio` mixer with opt-in `FLAC`/`MP3`/`OGG`, `.obj`/`.gltf` `mesh`, `tiled`, `terrain`, `nav`, `lighting`, `postfx`, and `scene` loop, backed by Windows (Win32/WinHTTP/waveOut) and Linux (X11/OpenSSL/ALSA) HAL backends.
+- **Sandbox, OS worker isolation & bundles**: default-deny permissions for network (with DNS rebinding IP pinning and private/loopback SSRF blocking unless explicitly allowlisted), handle-verified filesystem outside root (blocking NTFS junction/symlink escapes), `--os-sandbox` (Windows Low Integrity + nested Job Object / Linux `no_new_privs`), multi-channel audio, env, args, clipboard, global input, and process execution, plus `needs` declarations, `sandbox { ... }` privilege and hook attenuation, opaque handle IDs, and SHA-256 hashed `ASKANE-PAK` single-file bundles (`--bundle`, `--embed`, `--bundle-mode=hermetic|overlay`).
 - **Built-in tooling**: multiline REPL, `.askc` bytecode cache (`--no-cache`, cleaned via `askane clean`), `askane check [--diagnostic-format=json]` with compile-time asset audit (`E0565`, `W0501`/`W0502`), `askane lsp` stdio JSON-RPC language server, `askane --explain E0401`, `askane info`, `askane doctor`, `askane modules`, `askane bundle`, `askane fmt [--check] [--diff] [--stdin]`, `askane test [--deterministic] [--update-snapshots] [--filter=<pattern>]`, `askane permissions`, `askane init [--template app|game]`, `askane setup`, benchmark suite (`bench/`), and Windows Askane Studio v2 (`--gui`).
 
 ## How It Works Under the Hood
@@ -198,7 +199,7 @@ spec "player mana stays non-negative" {
 - [`diff`](src/modules/diff.rs): LCS line and value diff formatter — `lines`, `format`, `values`
 - [`fs`](src/modules/fs.rs): Sandboxed filesystem, streaming I/O & ASKANE-PAK VFS reads — `read`, `write`, `append`, `exists`, `remove`, `remove_dir`, `list_dir`, `walk`, `mkdir`, `is_dir`, `read_bytes`, `write_bytes`, `read_lines`, `write_lines`, `open_lines`, `open_writer`, `write_stream`, `temp_file`, `copy`, `copy_dir`, `move`, `size`, `glob`
 - [`geom`](src/modules/geom.rs): 2D/3D vectors, matrices, quaternions, rays, AABBs and frustums — `vec2`, `vec3`, `vec4`, `quat`, `quat_identity`, `quat_axis_angle`, `quat_euler`, `mat4`, `mat4_identity`, `mat4_translate`, `mat4_scale`, `mat4_rotate_x`, `mat4_rotate_y`, `mat4_rotate_z`, `mat4_from_quat`, `mat4_trs`, `mat4_look_at`, `mat4_perspective`, `mat4_ortho`, `mat4_mul`, `mat4_vec4`, `mat4_point`, `mat4_dir`, `mat4_transpose`, `mat4_det`, `mat4_inverse`, `x`, `y`, `z`, `w`, `to_list`, `rot90`, `rotate_vec2`, `rotate_vec3`, `deg_to_rad`, `rad_to_deg`, `dot`, `cross`, `len`, `len_sq`, `dist`, `normalize`, `lerp`, `slerp`, `conjugate`, `reflect`, `project`, `transform`, `transform_to_mat4`, `transform_point`, `transform_combine`, `aabb`, `aabb_contains`, `aabb_intersects`, `aabb_center`, `aabb_size`, `aabb_expand`, `aabb_transform`, `ray`, `ray_at`, `ray_aabb`, `ray_plane`, `plane`, `plane_from_point`, `plane_distance`, `frustum_from_mat4`, `frustum_contains_point`, `frustum_intersects_aabb`
-- [`gfx`](src/modules/gfx.rs): 2D framebuffer graphics (Win32/raw X11 window & headless), sprites, cameras & fonts — `window`, `headless`, `is_open`, `clear`, `rect`, `rect_alpha`, `circle`, `circle_alpha`, `line`, `pixel`, `text`, `rect_outline`, `circle_outline`, `width`, `height`, `load_image`, `draw_image`, `draw_image_keyed`, `draw_sprite_frame`, `draw_sprite_ex`, `draw_atlas`, `atlas_rect`, `make_anim`, `anim_update`, `anim_draw`, `anim_frame`, `image_width`, `image_height`, `set_title`, `delta`, `present`, `key_down`, `key_pressed`, `mouse_x`, `mouse_y`, `mouse_down`, `mouse_pressed`, `close`, `clip`, `reset_clip`, `surface_new`, `surface_free`, `surface_width`, `surface_height`, `surface_from_image`, `draw_to`, `draw_surface`, `draw_surface_scaled`, `draw_surface_keyed`, `draw_surface_alpha`, `read_pixel`, `frame_hash`, `layer_new`, `layer_free`, `layer_mode`, `layer_visible`, `layer_z`, `layer_parallax`, `draw_to_layer`, `compose_layers`, `set_camera`, `camera`, `reset_camera`, `set_camera_shake`, `update_camera`, `world_to_screen`, `screen_to_world`, `mouse_world`, `font_bitmap`, `font_load_bmfont`, `font_free`, `draw_text`, `measure_text`, `text_line_height`, `text_width`
+- [`gfx`](src/modules/gfx.rs): 2D framebuffer graphics (Win32/raw X11 window & headless), sprites, cameras & fonts — `window`, `headless`, `is_open`, `clear`, `rect`, `rect_alpha`, `circle`, `circle_alpha`, `line`, `pixel`, `text`, `rect_outline`, `circle_outline`, `triangle`, `triangle_shaded`, `draw_mesh`, `clear_depth`, `width`, `height`, `load_image`, `draw_image`, `draw_image_keyed`, `draw_sprite_frame`, `draw_sprite_ex`, `draw_atlas`, `atlas_rect`, `make_anim`, `anim_update`, `anim_draw`, `anim_frame`, `image_width`, `image_height`, `set_title`, `delta`, `present`, `key_down`, `key_pressed`, `mouse_x`, `mouse_y`, `mouse_down`, `mouse_pressed`, `close`, `clip`, `reset_clip`, `surface_new`, `surface_free`, `surface_width`, `surface_height`, `surface_from_image`, `draw_to`, `draw_surface`, `draw_surface_scaled`, `draw_surface_keyed`, `draw_surface_alpha`, `read_pixel`, `frame_hash`, `layer_new`, `layer_free`, `layer_mode`, `layer_visible`, `layer_z`, `layer_parallax`, `draw_to_layer`, `compose_layers`, `set_camera`, `camera`, `reset_camera`, `set_camera_shake`, `update_camera`, `world_to_screen`, `screen_to_world`, `mouse_world`, `font_bitmap`, `font_load_bmfont`, `font_load_ttf`, `font_free`, `draw_text`, `measure_text`, `text_line_height`, `text_width`
 - [`glob`](src/modules/glob.rs): Linear/DP-bounded glob pattern matching — `match`
 - [`hash`](src/modules/hash.rs): Non-keyed hashes: SHA-256, CRC32, FNV-1a — `sha256`, `crc32`, `fnv1a`
 - [`hex`](src/modules/hex.rs): Hexadecimal byte encoding and decoding — `encode`, `decode`
@@ -213,7 +214,7 @@ spec "player mana stays non-negative" {
 - [`log`](src/modules/log.rs): Structured leveled logger with automatic secret redaction — `set_level`, `json`, `format`, `debug`, `info`, `warn`, `error`
 - [`math`](src/modules/math.rs): Floating-point & scalar math helpers (sqrt, pow, sin, cos, clamp, lerp, atan2) — `sqrt`, `abs`, `pow`, `sin`, `cos`, `floor`, `ceil`, `round`, `min`, `max`, `clamp`, `lerp`, `dist`, `atan2`, `pi`, `e`
 - [`mem`](src/modules/mem.rs) (windows): Process memory inspection (--unsafe + ASKANE_ENABLE_UNSAFE_MEM=1) — `current_pid`, `find_pid`, `open`, `close`, `module_base`, `read_i32`, `read_i64`, `read_f32`, `read_f64`, `read_bytes`, `write_i32`, `write_i64`, `write_f32`, `write_f64`
-- [`mesh`](src/modules/mesh.rs): OBJ/glTF/GLB 3D model loading, stats, verification & ASKAS cache — `load`, `stats`, `aabb`, `nodes`, `materials`, `warnings`, `flatten`, `verify`, `close`, `free`
+- [`mesh`](src/modules/mesh.rs): OBJ/glTF/GLB 3D model loading, stats, verification & ASKAS cache — `create`, `load`, `stats`, `aabb`, `nodes`, `materials`, `warnings`, `flatten`, `verify`, `close`, `free`
 - [`nav`](src/modules/nav.rs): Deterministic A* grid pathfinding, string-pulling & flow fields — `grid`, `from_solid`, `from_tiled`, `from_terrain`, `set_cost`, `is_walkable`, `find_path`, `path_smooth`, `flow_field`, `info`, `close`, `free`
 - [`net`](src/modules/net.rs): Sandboxed TCP & UDP sockets (requires --allow-net) — `tcp_listen`, `tcp_accept`, `tcp_connect`, `send`, `recv`, `udp_bind`, `udp_send_to`, `udp_recv_from`, `local_addr`, `peer_addr`, `close`
 - [`os`](src/modules/os.rs): Host OS metadata, cwd, home/temp dirs, env & args — `platform`, `arch`, `family`, `cpu_count`, `pid`, `sep`, `line_ending`, `cwd`, `home_dir`, `temp_dir`, `env`, `args`
@@ -277,6 +278,7 @@ Granular permission flags are supported in addition to `--unsafe`:
 - `--allow-env[=VAR,...]`: allow `sys.env()` / `os.env()` (all or specific variables)
 - `--allow-args`: allow `sys.args()` / `os.args()` (note: passing `-- <args>` after a script automatically enables script args without `--allow-args`, and `sys.exit([code])` works cleanly in CLI scripts; `--allow-net` blocks private/loopback SSRF IPs unless explicitly allowlisted)
 - `--bundle <pak>` / `--bundle-mode=hermetic|overlay`: run a packaged `ASKANE-PAK` archive in isolated or disk-overlay VFS mode
+- `--os-sandbox`: run the script inside an OS-hardened child worker (Windows Low Integrity Restricted Token + nested Job Object / Linux `no_new_privs`)
 - `--max-steps=N`: override the 10-million sandbox instruction budget
 - `--timeout=MS`: override the 30-second sandbox wall-clock deadline
 - `--allow-clipboard`: allow `clipboard.get_text()` and `clipboard.set_text()`
@@ -285,7 +287,7 @@ Granular permission flags are supported in addition to `--unsafe`:
 
 `askane --unsafe script.ask` enables unrestricted files, HTTPS network requests and system functions. Memory access additionally requires `ASKANE_ENABLE_UNSAFE_MEM=1`. HTTPS requests verify certificates and hostnames using WinHTTP on Windows and OpenSSL (`libssl` with `SSL_VERIFY_PEER`) on Linux, reject non-`https://` redirects, disable ambient Windows authentication, and enforce per-operation timeouts. HTTP errors omit URLs to avoid leaking query-string credentials. The API example requires `--allow-net=httpbin.org` or `--unsafe`.
 
-This is an in-process policy, **not an OS security boundary**: filesystem checks are not atomic with opening files, hard links are not isolated, host OS/native allocations outside metered budgets are not isolated, and graphics/console I/O remain available. Run hostile scripts in an OS-isolated environment without sensitive files. HTTPS is encryption, not anonymity: a contacted server can see your public IP address. See [TERMS.md](TERMS.md), [SECURITY.md](SECURITY.md), [SECURITY_AUDIT.md](SECURITY_AUDIT.md), and [ROADMAP.md](ROADMAP.md) for terms, boundaries, findings, and upcoming work.
+This is primarily an in-process capability policy (with optional `--os-sandbox` process hardening on Windows/Linux), **not a hardware VM boundary**: hard links are not isolated outside `--os-sandbox`, host OS/native allocations outside metered budgets depend on OS limits, and graphics/console I/O remain available. Run hostile scripts inside `--os-sandbox` or a dedicated VM/container without sensitive files. HTTPS is encryption, not anonymity: a contacted server can see your public IP address. See [CHANGELOG.md](CHANGELOG.md), [TERMS.md](TERMS.md), [SECURITY.md](SECURITY.md), [SECURITY_AUDIT.md](SECURITY_AUDIT.md), and [ROADMAP.md](ROADMAP.md) for terms, boundaries, findings, and upcoming work.
 
 ## Roadmap
 
@@ -293,7 +295,7 @@ This is an in-process policy, **not an OS security boundary**: filesystem checks
   <img src="docs/roadmap.jpg" alt="Askane Roadmap" />
 </a>
 
-Click [ROADMAP.md](ROADMAP.md) for the full milestone breakdown (released history through `v0.20.1`, and the upcoming `v0.21.0` rasterizer/fonts -> `v0.22.0` `gfx3d` plan).
+Click [ROADMAP.md](ROADMAP.md) for the full milestone breakdown (released history through `v0.21.0`, and the upcoming `v0.22.0` `gfx3d` plan).
 
 ## Mascot
 

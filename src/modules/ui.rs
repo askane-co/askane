@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 use crate::modules::build_module;
 use crate::value::Value;
@@ -2072,7 +2071,7 @@ fn mod_events(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             .as_mut()
             .map(|s| std::mem::take(&mut s.events))
             .unwrap_or_default();
-        Ok(Value::List(Rc::new(RefCell::new(evs))))
+        Ok(Value::list(evs))
     })
 }
 
@@ -2117,7 +2116,7 @@ fn mod_layout(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     }
     result.insert(
         "_nodes".to_string(),
-        Value::List(Rc::new(RefCell::new(list_vals))),
+        Value::list(list_vals),
     );
     Ok(Value::dict(result))
 }

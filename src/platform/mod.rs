@@ -1,6 +1,8 @@
 pub mod dl;
 pub mod linux_tls;
 pub mod linux_x11;
+pub mod os_fs;
+pub mod os_sandbox;
 
 use std::env;
 

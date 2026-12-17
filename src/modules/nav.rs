@@ -191,13 +191,13 @@ fn nav_find_path(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let out: Vec<Value> = path
         .into_iter()
         .map(|[x, y]| {
-            Value::List(Rc::new(RefCell::new(vec![
+            Value::list(vec![
                 Value::Int(x as i64),
                 Value::Int(y as i64),
-            ])))
+            ])
         })
         .collect();
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn nav_path_smooth(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -224,13 +224,13 @@ fn nav_path_smooth(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let out: Vec<Value> = smoothed
         .into_iter()
         .map(|[x, y]| {
-            Value::List(Rc::new(RefCell::new(vec![
+            Value::list(vec![
                 Value::Int(x as i64),
                 Value::Int(y as i64),
-            ])))
+            ])
         })
         .collect();
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn nav_flow_field(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -247,7 +247,7 @@ fn nav_flow_field(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let mut dict = new_dict_with_capacity(3);
     dict.insert("width".to_string(), Value::Int(g.width as i64));
     dict.insert("height".to_string(), Value::Int(g.height as i64));
-    dict.insert("dirs".to_string(), Value::List(Rc::new(RefCell::new(dir_vals))));
+    dict.insert("dirs".to_string(), Value::list(dir_vals));
     Ok(Value::dict(dict))
 }
 

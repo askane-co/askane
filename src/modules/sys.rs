@@ -1,7 +1,5 @@
-use std::cell::RefCell;
 use std::env;
 use std::process;
-use std::rc::Rc;
 
 use crate::modules::build_module;
 use crate::value::{new_dict_with_capacity, Value};
@@ -33,7 +31,7 @@ fn sys_args(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         Some(args) => args.iter().map(|s| Value::from_str(s.clone())).collect(),
         None => env::args().map(Value::from_str).collect(),
     };
-    Ok(Value::List(Rc::new(RefCell::new(list))))
+    Ok(Value::list(list))
 }
 
 fn sys_env(vm: &mut VM, args: &[Value]) -> Result<Value, String> {

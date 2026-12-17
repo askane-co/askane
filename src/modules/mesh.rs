@@ -93,10 +93,31 @@ pub(crate) fn register_mesh(mut mesh: MeshData, vm: &mut VM) -> Result<Value, St
     Ok(new_handle(&mesh_def(), "Mesh", id))
 }
 
+pub(crate) enum MeshOrModel {
+    Mesh(Rc<MeshData>),
+    Model(Rc<Model>),
+}
+
+pub(crate) fn extract_mesh_or_model(val: &Value, ctx: &str) -> Result<MeshOrModel, String> {
+    if let Some(id) = is_model_handle(val) {
+        return Ok(MeshOrModel::Model(get_model_rc(id)?));
+    }
+    if let Some(id) = is_mesh_handle(val) {
+        let mesh = MESHES.with(|b| b.borrow().get(id, "Mesh").cloned())?;
+        return Ok(MeshOrModel::Mesh(mesh));
+    }
+    Err(err_bad_opt(format!(
+        "{} expects a Model or Mesh handle, got '{}'",
+        ctx,
+        val.type_name()
+    )))
+}
+
 pub fn module() -> Value {
     build_module(
         "mesh",
         &[
+            ("create", mesh_create),
             ("load", mesh_load),
             ("stats", mesh_stats),
             ("aabb", mesh_aabb),
@@ -118,6 +139,229 @@ fn is_model_handle(val: &Value) -> Option<u64> {
 
 fn is_mesh_handle(val: &Value) -> Option<u64> {
     extract_handle_id(val, "Mesh", "mesh").ok()
+}
+
+fn parse_color4_val(val: &Value, ctx: &str) -> Result<[f32; 4], String> {
+    match val {
+        Value::Int(c) => {
+            let u = *c as u32;
+            let a = if (u >> 24) == 0 {
+                1.0
+            } else {
+                ((u >> 24) & 0xFF) as f32 / 255.0
+            };
+            Ok([
+                ((u >> 16) & 0xFF) as f32 / 255.0,
+                ((u >> 8) & 0xFF) as f32 / 255.0,
+                (u & 0xFF) as f32 / 255.0,
+                a,
+            ])
+        }
+        Value::Vec3(a) => Ok([a[0], a[1], a[2], 1.0]),
+        Value::List(l) => {
+            let b = l.borrow();
+            if b.len() < 3 || b.len() > 4 {
+                return Err(err_bad_opt(format!("{} color expects 3 or 4 numbers", ctx)));
+            }
+            let r = crate::modules::scene_util::expect_f32(&b[0], ctx)?;
+            let g = crate::modules::scene_util::expect_f32(&b[1], ctx)?;
+            let bl = crate::modules::scene_util::expect_f32(&b[2], ctx)?;
+            let al = if b.len() == 4 {
+                crate::modules::scene_util::expect_f32(&b[3], ctx)?
+            } else if r > 1.0 || g > 1.0 || bl > 1.0 {
+                255.0
+            } else {
+                1.0
+            };
+            if r > 1.0 || g > 1.0 || bl > 1.0 || al > 1.0 {
+                Ok([r / 255.0, g / 255.0, bl / 255.0, al / 255.0])
+            } else {
+                Ok([r, g, bl, al])
+            }
+        }
+        other => Err(err_bad_opt(format!(
+            "{} color expects int, vec3, or list, got '{}'",
+            ctx,
+            other.type_name()
+        ))),
+    }
+}
+
+fn mesh_create(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
+    use crate::modules::scene_util::{expect_f32, expect_vec3};
+    use crate::scene::geom::{Aabb, Vec3};
+    use crate::scene::model::{GroupRange, MAX_MESH_TRIS, MAX_MESH_VERTICES, MeshStats, SourceFormat};
+
+    if args.len() < 2 || args.len() > 3 {
+        return Err(err_bad_opt("mesh.create() expects (positions, indices, [opts])"));
+    }
+    let Value::List(pos_list) = &args[0] else {
+        return Err(err_bad_opt("mesh.create() positions must be a list of vec3 or [x,y,z]"));
+    };
+    let Value::List(idx_list) = &args[1] else {
+        return Err(err_bad_opt("mesh.create() indices must be a list of int"));
+    };
+
+    let pos_len = pos_list.borrow().len();
+    let idx_len = idx_list.borrow().len();
+    if pos_len == 0 || pos_len > MAX_MESH_VERTICES {
+        return Err(err_bad_opt(format!(
+            "mesh.create() vertex count {} must be in 1..={}",
+            pos_len, MAX_MESH_VERTICES
+        )));
+    }
+    if idx_len < 3 || (idx_len / 3) > MAX_MESH_TRIS || idx_len % 3 != 0 {
+        return Err(err_bad_opt(format!(
+            "mesh.create() index count {} must be a multiple of 3 (max {} tris)",
+            idx_len, MAX_MESH_TRIS
+        )));
+    }
+    vm.charge_alloc(pos_len.saturating_mul(32).saturating_add(idx_len * 4))?;
+
+    let mut positions = Vec::with_capacity(pos_len);
+    for item in pos_list.borrow().iter() {
+        let v = expect_vec3(item, "mesh.create() position")?;
+        positions.push(v.to_array());
+    }
+    let mut indices = Vec::with_capacity(idx_len);
+    for item in idx_list.borrow().iter() {
+        let Value::Int(i) = item else {
+            return Err(err_bad_opt("mesh.create() indices must contain integers"));
+        };
+        if *i < 0 || (*i as usize) >= pos_len {
+            return Err(err_bad_opt(format!(
+                "mesh.create() index {} out of 0..{} bounds",
+                i, pos_len
+            )));
+        }
+        indices.push(*i as u32);
+    }
+
+    let mut name = "procedural".to_string();
+    let mut normals_opt: Option<Vec<[f32; 3]>> = None;
+    let mut uvs_opt: Option<Vec<[f32; 2]>> = None;
+    let mut colors_opt: Option<Vec<[f32; 4]>> = None;
+
+    if let Some(opts) = args.get(2) {
+        if !matches!(opts, Value::Unit) {
+            let Value::Dict(d) = opts else {
+                return Err(err_bad_opt("mesh.create() opts must be a dict"));
+            };
+            for (k, v) in d.borrow().iter() {
+                if matches!(v, Value::Unit) {
+                    continue;
+                }
+                match k.as_str() {
+                    "name" => name = expect_str(v, "mesh.create() name")?.to_string(),
+                    "normals" => {
+                        let Value::List(nl) = v else {
+                            return Err(err_bad_opt("mesh.create() normals must be list"));
+                        };
+                        if nl.borrow().len() != pos_len {
+                            return Err(err_bad_opt("mesh.create() normals length must match positions"));
+                        }
+                        let mut ns = Vec::with_capacity(pos_len);
+                        for item in nl.borrow().iter() {
+                            ns.push(expect_vec3(item, "mesh.create() normal")?.normalize().to_array());
+                        }
+                        normals_opt = Some(ns);
+                    }
+                    "uvs" => {
+                        let Value::List(ul) = v else {
+                            return Err(err_bad_opt("mesh.create() uvs must be list"));
+                        };
+                        if ul.borrow().len() != pos_len {
+                            return Err(err_bad_opt("mesh.create() uvs length must match positions"));
+                        }
+                        let mut us = Vec::with_capacity(pos_len);
+                        for item in ul.borrow().iter() {
+                            match item {
+                                Value::Vec2(u, vv) => us.push([*u, *vv]),
+                                Value::List(pair) => {
+                                    let pb = pair.borrow();
+                                    if pb.len() != 2 {
+                                        return Err(err_bad_opt("mesh.create() uv expects [u, v]"));
+                                    }
+                                    us.push([
+                                        expect_f32(&pb[0], "mesh.create() u")?,
+                                        expect_f32(&pb[1], "mesh.create() v")?,
+                                    ]);
+                                }
+                                other => {
+                                    return Err(err_bad_opt(format!(
+                                        "mesh.create() uv expects vec2 or [u, v], got '{}'",
+                                        other.type_name()
+                                    )));
+                                }
+                            }
+                        }
+                        uvs_opt = Some(us);
+                    }
+                    "colors" => {
+                        let Value::List(cl) = v else {
+                            return Err(err_bad_opt("mesh.create() colors must be list"));
+                        };
+                        if cl.borrow().len() != pos_len {
+                            return Err(err_bad_opt("mesh.create() colors length must match positions"));
+                        }
+                        let mut cs = Vec::with_capacity(pos_len);
+                        for item in cl.borrow().iter() {
+                            cs.push(parse_color4_val(item, "mesh.create() color")?);
+                        }
+                        colors_opt = Some(cs);
+                    }
+                    other => {
+                        return Err(err_bad_opt(format!("mesh.create(): unknown option '{}'", other)));
+                    }
+                }
+            }
+        }
+    }
+
+    let normals = normals_opt.unwrap_or_else(|| {
+        let mut acc = vec![Vec3::zero(); pos_len];
+        for tri in indices.chunks_exact(3) {
+            let p0 = Vec3::from_array(positions[tri[0] as usize]);
+            let p1 = Vec3::from_array(positions[tri[1] as usize]);
+            let p2 = Vec3::from_array(positions[tri[2] as usize]);
+            let fn_v = p1.sub(p0).cross(p2.sub(p0));
+            acc[tri[0] as usize] = acc[tri[0] as usize].add(fn_v);
+            acc[tri[1] as usize] = acc[tri[1] as usize].add(fn_v);
+            acc[tri[2] as usize] = acc[tri[2] as usize].add(fn_v);
+        }
+        acc.into_iter()
+            .map(|n| {
+                let len = n.len();
+                if len > 1e-6 {
+                    n.scale(1.0 / len).to_array()
+                } else {
+                    [0.0, 1.0, 0.0]
+                }
+            })
+            .collect()
+    });
+    let uvs = uvs_opt.unwrap_or_else(|| vec![[0.0, 0.0]; pos_len]);
+    let mut mesh = MeshData {
+        name,
+        positions,
+        normals,
+        uvs,
+        colors: colors_opt,
+        groups: vec![GroupRange {
+            first_index: 0,
+            index_count: indices.len() as u32,
+            material_index: None,
+        }],
+        indices,
+        splat_weights: None,
+        aabb: Aabb::new(Vec3::zero(), Vec3::zero()),
+        stats: MeshStats::default(),
+        source: SourceFormat::Generated,
+        budget: None,
+    };
+    let mut warns = Vec::new();
+    verify_mesh_data(&mut mesh, &mut warns)?;
+    register_mesh(mesh, vm)
 }
 
 fn mesh_load(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -275,7 +519,7 @@ fn mesh_nodes(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         d.insert("aabb".to_string(), aabb_to_val(vm, nd.aabb_world)?);
         out.push(Value::dict(d));
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn mesh_materials(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -323,7 +567,7 @@ fn mesh_materials(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         d.insert("textures".to_string(), Value::dict(tex));
         out.push(Value::dict(d));
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn mesh_warnings(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -333,7 +577,7 @@ fn mesh_warnings(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let model = extract_model(&args[0], "mesh.warnings()")?;
     vm.charge_alloc(model.warnings.len().saturating_mul(64))?;
     let list: Vec<Value> = model.warnings.iter().map(|w| Value::from_str(w)).collect();
-    Ok(Value::List(Rc::new(RefCell::new(list))))
+    Ok(Value::list(list))
 }
 
 fn mesh_flatten(vm: &mut VM, args: &[Value]) -> Result<Value, String> {

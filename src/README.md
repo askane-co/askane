@@ -6,7 +6,7 @@ Askane compiles `.ask` scripts through a clean 4-stage pipeline inside a single 
 
 | File | Role |
 | --- | --- |
-| [main.rs](main.rs) | CLI frontend (`run`, `check`, `test`, `fmt`, `init`, `setup`, `info`, `doctor`, `modules`, `bundle`, `lsp`, `clean`, `permissions`, REPL) |
+| [main.rs](main.rs) | CLI frontend (`run`, `check`, `test`, `fmt`, `init`, `setup`, `info`, `doctor`, `modules`, `bundle`, `lsp`, `clean`, `permissions`, `--os-sandbox`, REPL) |
 | [lexer.rs](lexer.rs) | Tokenizer with UTF-8 BOM skip, line/column spans, strings, raw/bytes literals, comments |
 | [ast.rs](ast.rs) | Abstract Syntax Tree nodes (expressions, statements, patterns, `struct`, `spec` blocks) |
 | [parser.rs](parser.rs) | Recursive-descent parser, precedence, error recovery, pipelines (`\|>`, `\|?>`, `\|*>`, `\|>=`) |
@@ -18,7 +18,8 @@ Askane compiles `.ask` scripts through a clean 4-stage pipeline inside a single 
 | [bundle.rs](bundle.rs) & [asset_audit.rs](asset_audit.rs) | `ASKANE-PAK` single-file bundler/VFS (`hermetic`/`overlay`) and static asset audit |
 | [registry.rs](registry.rs) & [lsp.rs](lsp.rs) | Single-source docs/signature registry and stdio JSON-RPC Language Server |
 | [diag.rs](diag.rs) | Structured diagnostics (`E...` / `W...`), `did you mean`, JSON output, `--explain` |
-| [platform/](platform/mod.rs), [media/](media/mod.rs), [scene/](scene/mod.rs) | Cross-platform Win32/X11/OpenSSL/ALSA HAL, pure-Rust codecs/audio mixer, maps/terrain/meshes |
+| [platform/](platform/mod.rs), [media/](media/mod.rs), [scene/](scene/mod.rs) | Cross-platform Win32/X11/OpenSSL/ALSA HAL, OS hardening (`os_fs.rs`, `os_sandbox.rs`), pure-Rust image/audio codecs (`WAV`/`ADPCM`/`FLAC`/`MP3`/`OGG`), maps/terrain/meshes |
+| [raster.rs](raster.rs) & [font_ttf.rs](font_ttf.rs) | `#![forbid(unsafe_code)]` software 3D triangle rasterizer (`mesh.create`, `gfx.triangle*`, `gfx.draw_mesh`) and TrueType `.ttf` parser/rasterizer |
 | [gui.rs](gui.rs) | Askane Studio v2 (Windows Win32 editor, project tree, tabs, Job Object runner) |
 | [setup.rs](setup.rs) | Windows User `PATH` & `.ask` Explorer association installer (`askane setup`) |
 

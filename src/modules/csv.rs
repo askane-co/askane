@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-use std::rc::Rc;
 
 use crate::modules::build_module;
 use crate::value::{Value, new_dict_with_capacity};
@@ -129,10 +127,10 @@ fn csv_parse(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         .into_iter()
         .map(|r| {
             let cells = r.into_iter().map(Value::from_str).collect();
-            Value::List(Rc::new(RefCell::new(cells)))
+            Value::list(cells)
         })
         .collect();
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn csv_parse_dicts(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -151,7 +149,7 @@ fn csv_parse_dicts(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let delim = get_delimiter(args.get(1), "parse_dicts")?;
     let mut rows = parse_csv_rows(vm, text, delim)?;
     if rows.is_empty() {
-        return Ok(Value::List(Rc::new(RefCell::new(Vec::new()))));
+        return Ok(Value::list(Vec::new()));
     }
     let headers = rows.remove(0);
     let mut out = Vec::with_capacity(rows.len());
@@ -167,7 +165,7 @@ fn csv_parse_dicts(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         }
         out.push(Value::dict(map));
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn csv_stringify(vm: &mut VM, args: &[Value]) -> Result<Value, String> {

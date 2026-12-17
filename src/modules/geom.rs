@@ -627,7 +627,7 @@ fn geom_to_list(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         }
     };
     vm.charge_alloc(floats.len() * std::mem::size_of::<Value>())?;
-    Ok(Value::List(Rc::new(std::cell::RefCell::new(floats))))
+    Ok(Value::list(floats))
 }
 
 fn geom_rot90(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -1055,7 +1055,7 @@ fn geom_frustum_from_mat4(vm: &mut VM, args: &[Value]) -> Result<Value, String> 
     let mut map = new_dict_with_capacity(1);
     map.insert(
         "planes".to_string(),
-        Value::List(Rc::new(std::cell::RefCell::new(planes))),
+        Value::list(planes),
     );
     Ok(Value::dict(map))
 }

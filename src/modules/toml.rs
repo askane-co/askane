@@ -303,7 +303,7 @@ fn parse_toml_value(vm: &mut VM, raw: &str, depth: usize) -> Result<Value, Strin
             }
         }
         vm.charge_alloc(out.len().saturating_mul(std::mem::size_of::<Value>()))?;
-        return Ok(Value::List(Rc::new(RefCell::new(out))));
+        return Ok(Value::list(out));
     }
     if s.starts_with('{') && s.ends_with('}') {
         let inner = s[1..s.len() - 1].trim();
@@ -365,7 +365,7 @@ fn ensure_table(
                 let is_new_list = !m.contains_key(seg);
                 let entry = m
                     .entry(seg.clone())
-                    .or_insert_with(|| Value::List(Rc::new(RefCell::new(Vec::new()))));
+                    .or_insert_with(|| Value::list(Vec::new()));
                 let Value::List(list_rc) = entry else {
                     return Err(format!("TOML key '{}' is not an array of tables", seg));
                 };
@@ -394,7 +394,7 @@ fn ensure_table(
             let is_new_list = !root.contains_key(seg);
             let entry = root
                 .entry(seg.clone())
-                .or_insert_with(|| Value::List(Rc::new(RefCell::new(Vec::new()))));
+                .or_insert_with(|| Value::list(Vec::new()));
             let Value::List(list_rc) = entry else {
                 return Err(format!("TOML key '{}' is not an array of tables", seg));
             };

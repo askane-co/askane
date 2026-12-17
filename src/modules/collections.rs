@@ -56,7 +56,7 @@ fn make_struct_def(
         field_names,
         field_index,
         field_defaults,
-        methods: method_map,
+        methods: method_map.into_inner(),
     })
 }
 
@@ -68,7 +68,7 @@ fn extract_items(vm: &mut VM, val: &Value, ctx: &str) -> Result<Vec<Value>, Stri
                 return Err(format!("{}: list exceeds 1,000,000 items", ctx));
             }
             vm.charge_alloc(len.saturating_mul(std::mem::size_of::<Value>()))?;
-            Ok(l.borrow().clone())
+            Ok(l.borrow().0.clone())
         }
         Value::Set(s) => {
             let len = s.borrow().items.len();
@@ -154,11 +154,11 @@ fn col_deque(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     );
     Ok(Value::StructInstance(Rc::new(StructInstance {
         def,
-        fields: RefCell::new(vec![Value::List(Rc::new(RefCell::new(items))), maxlen]),
+        fields: RefCell::new(vec![Value::list(items), maxlen]),
     })))
 }
 
-fn as_deque(v: &Value, ctx: &str) -> Result<(Rc<RefCell<Vec<Value>>>, Option<usize>), String> {
+fn as_deque(v: &Value, ctx: &str) -> Result<(Rc<RefCell<crate::value::ListVec>>, Option<usize>), String> {
     let Value::StructInstance(inst) = v else {
         return Err(format!("{} expects Deque receiver", ctx));
     };
@@ -262,9 +262,9 @@ fn deque_to_list(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("Deque.to_list() expects 0 arguments".to_string());
     }
     let (list_rc, _) = as_deque(&args[0], "Deque.to_list")?;
-    let items = list_rc.borrow().clone();
+    let items = list_rc.borrow().0.clone();
     vm.charge_alloc(items.len().saturating_mul(std::mem::size_of::<Value>()))?;
-    Ok(Value::List(Rc::new(RefCell::new(items))))
+    Ok(Value::list(items))
 }
 
 fn deque_clear(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -390,14 +390,14 @@ fn counter_most_common(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let out: Vec<Value> = pairs
         .into_iter()
         .map(|(k, n)| {
-            Value::List(Rc::new(RefCell::new(vec![
+            Value::list(vec![
                 Value::from_str(k),
                 Value::Int(n),
-            ])))
+            ])
         })
         .collect();
     vm.charge_alloc(out.len().saturating_mul(std::mem::size_of::<Value>()))?;
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn counter_total(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -442,7 +442,7 @@ fn col_priority_queue(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     Ok(Value::StructInstance(Rc::new(StructInstance {
         def,
         fields: RefCell::new(vec![
-            Value::List(Rc::new(RefCell::new(Vec::new()))),
+            Value::list(Vec::new()),
             Value::Int(0),
         ]),
     })))
@@ -494,11 +494,11 @@ fn pq_push(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         };
         (Rc::clone(l), next_seq)
     };
-    let entry = Value::List(Rc::new(RefCell::new(vec![
+    let entry = Value::list(vec![
         args[1].clone(),
         Value::Int(seq),
         args[2].clone(),
-    ])));
+    ]);
     let mut heap = heap_rc.borrow_mut();
     heap.push(entry);
     let mut idx = heap.len() - 1;
@@ -634,7 +634,7 @@ fn col_groupby(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     vm.charge_alloc(groups.len().saturating_mul(64))?;
     let mut out = new_dict_with_capacity(groups.len());
     for (k, v) in groups {
-        out.insert(k, Value::List(Rc::new(RefCell::new(v))));
+        out.insert(k, Value::list(v));
     }
     Ok(Value::dict(out))
 }
@@ -663,7 +663,7 @@ fn col_window(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let items = extract_items(vm, &args[0], "collections.window")?;
     let size = sz as usize;
     if items.len() < size {
-        return Ok(Value::List(Rc::new(RefCell::new(Vec::new()))));
+        return Ok(Value::list(Vec::new()));
     }
     let num_windows = ((items.len() - size) / step) + 1;
     let total_elems = num_windows
@@ -682,10 +682,10 @@ fn col_window(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         if (out.len() & 1023) == 0 {
             vm.check_timeout()?;
         }
-        out.push(Value::List(Rc::new(RefCell::new(
+        out.push(Value::list(
             items[i..i + size].to_vec(),
-        ))));
+        ));
         i += step;
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }

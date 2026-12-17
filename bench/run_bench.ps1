@@ -2,7 +2,11 @@ param(
     [string[]]$Binaries = @(),
     [int]$Runs = 3,
     [switch]$ShowRaw,
-    [switch]$SkipLanguages
+    [switch]$SkipLanguages,
+    [switch]$MeasureStartup,
+    [double]$MinScore = 0.0,
+    [double]$MaxSizeMB = 0.0,
+    [double]$MaxStartupMs = 0.0
 )
 
 $ErrorActionPreference = "Stop"
@@ -269,6 +273,27 @@ foreach ($target in $Targets) {
     }
 
     Write-Host ("  TOTAL SCORE        : {0,5:N2} / 100" -f $weightedTotal) -ForegroundColor Green
+
+    $sizeBytes = $null
+    $sizeMB = $null
+    $startupMs = $null
+    if ($target.Kind -eq "Askane" -and (Test-Path $target.Exe)) {
+        $sizeBytes = (Get-Item $target.Exe).Length
+        $sizeMB = [math]::Round($sizeBytes / 1048576.0, 2)
+        if ($MeasureStartup -or $MaxStartupMs -gt 0.0) {
+            $sw = [System.Diagnostics.Stopwatch]::new()
+            $null = & $target.Exe -e "0" 2>$null
+            $startSamples = New-Object System.Collections.Generic.List[double]
+            for ($s = 0; $s -lt 5; $s++) {
+                $sw.Restart()
+                $null = & $target.Exe -e "0" 2>$null
+                $sw.Stop()
+                $startSamples.Add($sw.Elapsed.TotalMilliseconds)
+            }
+            $startupMs = [math]::Round((Get-Median -Values $startSamples.ToArray()), 1)
+            Write-Host ("  Binary Size        : {0:N0} bytes ({1:N2} MiB) | Startup: {2:N1} ms" -f $sizeBytes, $sizeMB, $startupMs)
+        }
+    }
     Write-Host ""
 
     $Summary += [PSCustomObject]@{
@@ -279,8 +304,33 @@ foreach ($target in $Targets) {
         Visual      = $rowScores["04_visual"]
         Scripting   = $rowScores["05_scripting"]
         TotalScore  = [math]::Round($weightedTotal, 2)
+        SizeMB      = $sizeMB
+        StartupMs   = $startupMs
     }
 }
 
 Write-Host "=== Comparison Summary ===" -ForegroundColor Cyan
 $Summary | Format-Table -AutoSize
+
+if ($MinScore -gt 0.0 -or $MaxSizeMB -gt 0.0 -or $MaxStartupMs -gt 0.0) {
+    $gateFailed = $false
+    foreach ($row in $Summary) {
+        if ($row.Runtime -notmatch '^(Askane|askane)') { continue }
+        if ($MinScore -gt 0.0 -and $row.TotalScore -lt $MinScore) {
+            Write-Error ("Perf gate failed for {0}: score {1} < min {2}" -f $row.Runtime, $row.TotalScore, $MinScore)
+            $gateFailed = $true
+        }
+        if ($MaxSizeMB -gt 0.0 -and $null -ne $row.SizeMB -and $row.SizeMB -gt $MaxSizeMB) {
+            Write-Error ("Size gate failed for {0}: {1} MiB > max {2} MiB" -f $row.Runtime, $row.SizeMB, $MaxSizeMB)
+            $gateFailed = $true
+        }
+        if ($MaxStartupMs -gt 0.0 -and $null -ne $row.StartupMs -and $row.StartupMs -gt $MaxStartupMs) {
+            Write-Error ("Startup gate failed for {0}: {1} ms > max {2} ms" -f $row.Runtime, $row.StartupMs, $MaxStartupMs)
+            $gateFailed = $true
+        }
+    }
+    if ($gateFailed) {
+        exit 1
+    }
+    Write-Host "[ok] All performance/size/startup gates passed." -ForegroundColor Green
+}

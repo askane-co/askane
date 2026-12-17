@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -354,7 +353,7 @@ fn img_info(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
     let delays: Vec<Value> = im.delays_ms.iter().map(|&d| Value::Int(d as i64)).collect();
     map.insert(
         "delays_ms".to_string(),
-        Value::List(Rc::new(RefCell::new(delays))),
+        Value::list(delays),
     );
     Ok(Value::dict(map))
 }
@@ -471,7 +470,7 @@ fn img_get_pixel(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         Value::Int(rgba[2] as i64),
         Value::Int(rgba[3] as i64),
     ];
-    Ok(Value::List(Rc::new(RefCell::new(list))))
+    Ok(Value::list(list))
 }
 
 fn img_to_bytes(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
@@ -789,12 +788,12 @@ fn img_sample(_vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             )));
         }
     };
-    Ok(Value::List(Rc::new(RefCell::new(vec![
+    Ok(Value::list(vec![
         Value::Int(rgba[0] as i64),
         Value::Int(rgba[1] as i64),
         Value::Int(rgba[2] as i64),
         Value::Int(rgba[3] as i64),
-    ]))))
+    ]))
 }
 
 fn parse_atlas_opts(val: Option<&Value>) -> Result<(u32, u32), String> {

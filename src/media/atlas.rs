@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -249,7 +248,7 @@ pub fn atlas_to_value(atlas: &SpriteAtlas) -> Value {
     root.insert("height".to_string(), Value::Int(atlas.image.height as i64));
     root.insert("count".to_string(), Value::Int(atlas.frames.len() as i64));
     root.insert("frames".to_string(), Value::dict(frames_dict));
-    root.insert("order".to_string(), Value::List(Rc::new(RefCell::new(order_list))));
+    root.insert("order".to_string(), Value::list(order_list));
     Value::dict(root)
 }
 

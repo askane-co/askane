@@ -418,7 +418,7 @@ fn tiled_layers(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         d.insert("chunk_count".to_string(), Value::Int(l.chunks.len() as i64));
         out.push(Value::dict(d));
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn tiled_tile_at(vm: &mut VM, args: &[Value]) -> Result<Value, String> {

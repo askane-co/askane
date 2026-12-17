@@ -301,8 +301,8 @@ fn mod_mouse_pos(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
         return Err("input.mouse_pos() expects 0 arguments".to_string());
     }
     let (x, y) = platform::cursor_pos()?;
-    Ok(Value::List(std::rc::Rc::new(RefCell::new(vec![
+    Ok(Value::list(vec![
         Value::Int(x as i64),
         Value::Int(y as i64),
-    ]))))
+    ]))
 }

@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-use std::rc::Rc;
 
 use crate::modules::build_module;
 use crate::value::Value;
@@ -870,7 +868,7 @@ fn rx_captures(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
                     None => out.push(Value::Unit),
                 }
             }
-            Ok(Value::List(Rc::new(RefCell::new(out))))
+            Ok(Value::list(out))
         }
         None => Ok(Value::Unit),
     }
@@ -907,7 +905,7 @@ fn rx_find_all(vm: &mut VM, args: &[Value]) -> Result<Value, String> {
             None => break,
         }
     }
-    Ok(Value::List(Rc::new(RefCell::new(out))))
+    Ok(Value::list(out))
 }
 
 fn rx_replace(vm: &mut VM, args: &[Value]) -> Result<Value, String> {

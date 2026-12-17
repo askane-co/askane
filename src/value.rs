@@ -99,16 +99,130 @@ impl BuildHasher for FxBuildHasher {
 }
 
 pub type FastMap<K, V> = HashMap<K, V, FxBuildHasher>;
-pub type DictMap = FastMap<String, Value>;
+
+#[repr(transparent)]
+#[derive(Debug, Clone, Default)]
+pub struct ListVec(pub Vec<Value>);
+
+impl FromIterator<Value> for ListVec {
+    #[inline(always)]
+    fn from_iter<T: IntoIterator<Item = Value>>(iter: T) -> Self {
+        ListVec(iter.into_iter().collect())
+    }
+}
+
+impl std::ops::Deref for ListVec {
+    type Target = Vec<Value>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ListVec {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl From<Vec<Value>> for ListVec {
+    #[inline(always)]
+    fn from(v: Vec<Value>) -> Self {
+        ListVec(v)
+    }
+}
+
+impl IntoIterator for ListVec {
+    type Item = Value;
+    type IntoIter = std::vec::IntoIter<Value>;
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        let mut me = std::mem::ManuallyDrop::new(self);
+        std::mem::take(&mut me.0).into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a ListVec {
+    type Item = &'a Value;
+    type IntoIter = std::slice::Iter<'a, Value>;
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut ListVec {
+    type Item = &'a mut Value;
+    type IntoIter = std::slice::IterMut<'a, Value>;
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
+}
+
+#[repr(transparent)]
+#[derive(Debug, Clone, Default)]
+pub struct DictMap(pub FastMap<String, Value>);
+
+impl DictMap {
+    #[inline(always)]
+    pub fn into_inner(mut self) -> FastMap<String, Value> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for DictMap {
+    type Target = FastMap<String, Value>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for DictMap {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl IntoIterator for DictMap {
+    type Item = (String, Value);
+    type IntoIter = std::collections::hash_map::IntoIter<String, Value>;
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        let mut me = std::mem::ManuallyDrop::new(self);
+        std::mem::take(&mut me.0).into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a DictMap {
+    type Item = (&'a String, &'a Value);
+    type IntoIter = std::collections::hash_map::Iter<'a, String, Value>;
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut DictMap {
+    type Item = (&'a String, &'a mut Value);
+    type IntoIter = std::collections::hash_map::IterMut<'a, String, Value>;
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
+}
 
 #[inline]
 pub fn new_dict_map() -> DictMap {
-    HashMap::with_hasher(FxBuildHasher)
+    DictMap(HashMap::with_hasher(FxBuildHasher))
 }
 
 #[inline]
 pub fn new_dict_with_capacity(cap: usize) -> DictMap {
-    HashMap::with_capacity_and_hasher(cap, FxBuildHasher)
+    DictMap(HashMap::with_capacity_and_hasher(cap, FxBuildHasher))
 }
 
 #[derive(Clone)]
@@ -288,9 +402,6 @@ pub enum Value {
     Mat4(Rc<[f32; 16]>),
     Str(Rc<String>),
     Bytes(Rc<Vec<u8>>),
-    List(Rc<RefCell<Vec<Value>>>),
-    Dict(Rc<RefCell<DictMap>>),
-    Set(Rc<RefCell<AskaneSet>>),
     Range(Rc<RangeData>),
     Buffer(Rc<RefCell<BufData>>),
     Image(Rc<crate::media::image::MediaImage>),
@@ -298,78 +409,227 @@ pub enum Value {
     Sound(Rc<crate::media::audio::sound::SoundData>),
     Closure(Rc<Closure>),
     NativeFn(Rc<NativeFunction>),
-    BoundMethod(Rc<BoundMethod>),
     StructDef(Rc<StructDef>),
-    StructInstance(Rc<StructInstance>),
     Module(Rc<ModuleData>),
+    // Keep recursive-container variants contiguous at the tail.
+    List(Rc<RefCell<ListVec>>),
+    Dict(Rc<RefCell<DictMap>>),
+    Set(Rc<RefCell<AskaneSet>>),
+    StructInstance(Rc<StructInstance>),
+    BoundMethod(Rc<BoundMethod>),
 }
 
 // Compile-time guarantee required by Contract E1: Value stays 16 bytes in 100% safe Rust.
 const _: () = assert!(std::mem::size_of::<Value>() == 16);
 
-impl Drop for Value {
-    fn drop(&mut self) {
-        use std::cell::Cell;
-        thread_local! {
-            static DROPPING: Cell<bool> = const { Cell::new(false) };
+#[inline]
+fn is_unique_nested_container(v: &Value) -> bool {
+    match v {
+        Value::List(rc) => Rc::strong_count(rc) == 1,
+        Value::Dict(rc) => Rc::strong_count(rc) == 1,
+        Value::Set(rc) => Rc::strong_count(rc) == 1,
+        Value::StructInstance(rc) => Rc::strong_count(rc) == 1,
+        Value::BoundMethod(rc) => Rc::strong_count(rc) == 1,
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn iterative_drop_drain(seed: &mut Vec<Value>) {
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        static DROPPING: Cell<bool> = const { Cell::new(false) };
+        static WORKLIST: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    }
+    if DROPPING.try_with(|d| d.get()).unwrap_or(false) {
+        let _ = WORKLIST.try_with(|w| {
+            if let Ok(mut g) = w.try_borrow_mut() {
+                for v in seed.drain(..) {
+                    if is_unique_nested_container(&v) {
+                        g.push(v);
+                    }
+                }
+            }
+        });
+        return;
+    }
+    struct DropReset;
+    impl Drop for DropReset {
+        fn drop(&mut self) {
+            let _ = DROPPING.try_with(|d| d.set(false));
         }
-        let needs_iterative = match self {
-            Value::List(rc) => Rc::strong_count(rc) == 1,
-            Value::Dict(rc) => Rc::strong_count(rc) == 1,
-            Value::Set(rc) => Rc::strong_count(rc) == 1,
-            Value::StructInstance(rc) => Rc::strong_count(rc) == 1,
-            Value::BoundMethod(rc) => Rc::strong_count(rc) == 1,
-            _ => false,
-        };
-        if !needs_iterative {
-            return;
-        }
-        let already = DROPPING.with(|d| d.replace(true));
-        if already {
-            return;
-        }
-        let mut worklist: Vec<Value> = Vec::new();
-        fn drain_into(v: &mut Value, worklist: &mut Vec<Value>) {
-            match v {
-                Value::List(rc) if Rc::strong_count(rc) == 1 => {
-                    if let Ok(mut b) = rc.try_borrow_mut() {
-                        worklist.extend(b.drain(..));
-                    }
+    }
+    if DROPPING.try_with(|d| d.replace(true)).unwrap_or(true) {
+        return;
+    }
+    let _reset = DropReset;
+    let _ = WORKLIST.try_with(|w| {
+        if let Ok(mut g) = w.try_borrow_mut() {
+            for v in seed.drain(..) {
+                if is_unique_nested_container(&v) {
+                    g.push(v);
                 }
-                Value::Dict(rc) if Rc::strong_count(rc) == 1 => {
-                    if let Ok(mut b) = rc.try_borrow_mut() {
-                        worklist.extend(b.drain().map(|(_, val)| val));
-                    }
-                }
-                Value::Set(rc) if Rc::strong_count(rc) == 1 => {
-                    if let Ok(mut b) = rc.try_borrow_mut() {
-                        b.index.clear();
-                        worklist.extend(b.items.drain(..));
-                    }
-                }
-                Value::StructInstance(rc) if Rc::strong_count(rc) == 1 => {
-                    if let Ok(mut b) = rc.fields.try_borrow_mut() {
-                        worklist.extend(b.drain(..));
-                    }
-                }
-                Value::BoundMethod(rc) if Rc::strong_count(rc) == 1 => {
-                    if let Some(bm) = Rc::get_mut(rc) {
-                        worklist.push(std::mem::replace(&mut bm.receiver, Value::Unit));
-                        worklist.push(std::mem::replace(&mut bm.func, Value::Unit));
-                    }
-                }
-                _ => {}
             }
         }
-        drain_into(self, &mut worklist);
-        while let Some(mut item) = worklist.pop() {
-            drain_into(&mut item, &mut worklist);
+    });
+
+    fn drain_container_into(v: &mut Value, pushed: &mut Vec<Value>) {
+        match v {
+            Value::List(rc) if Rc::strong_count(rc) == 1 => {
+                if let Ok(mut b) = rc.try_borrow_mut() {
+                    for item in b.0.drain(..) {
+                        if is_unique_nested_container(&item) {
+                            pushed.push(item);
+                        }
+                    }
+                }
+            }
+            Value::Dict(rc) if Rc::strong_count(rc) == 1 => {
+                if let Ok(mut b) = rc.try_borrow_mut() {
+                    for (_, val) in b.0.drain() {
+                        if is_unique_nested_container(&val) {
+                            pushed.push(val);
+                        }
+                    }
+                }
+            }
+            Value::Set(rc) if Rc::strong_count(rc) == 1 => {
+                if let Ok(mut b) = rc.try_borrow_mut() {
+                    b.index.clear();
+                    for item in b.items.drain(..) {
+                        if is_unique_nested_container(&item) {
+                            pushed.push(item);
+                        }
+                    }
+                }
+            }
+            Value::StructInstance(rc) if Rc::strong_count(rc) == 1 => {
+                if let Ok(mut b) = rc.fields.try_borrow_mut() {
+                    for item in b.drain(..) {
+                        if is_unique_nested_container(&item) {
+                            pushed.push(item);
+                        }
+                    }
+                }
+            }
+            Value::BoundMethod(rc) if Rc::strong_count(rc) == 1 => {
+                if let Some(bm) = Rc::get_mut(rc) {
+                    let r = std::mem::replace(&mut bm.receiver, Value::Unit);
+                    if is_unique_nested_container(&r) {
+                        pushed.push(r);
+                    }
+                    let f = std::mem::replace(&mut bm.func, Value::Unit);
+                    if is_unique_nested_container(&f) {
+                        pushed.push(f);
+                    }
+                }
+            }
+            _ => {}
         }
-        DROPPING.with(|d| d.set(false));
+    }
+
+    let mut local_batch: Vec<Value> = Vec::new();
+    loop {
+        let next = WORKLIST
+            .try_with(|w| w.try_borrow_mut().ok().and_then(|mut g| g.pop()))
+            .ok()
+            .flatten();
+        let Some(mut item) = next else {
+            break;
+        };
+        drain_container_into(&mut item, &mut local_batch);
+        drop(item);
+        if !local_batch.is_empty() {
+            let _ = WORKLIST.try_with(|w| {
+                if let Ok(mut g) = w.try_borrow_mut() {
+                    g.append(&mut local_batch);
+                }
+            });
+        }
+    }
+    let _ = WORKLIST.try_with(|w| {
+        if let Ok(mut g) = w.try_borrow_mut() {
+            if g.capacity() > 4096 {
+                g.shrink_to(256);
+            }
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn iterative_drop_dict(map: &mut FastMap<String, Value>) {
+    let mut seed: Vec<Value> = Vec::new();
+    for (_, v) in map.drain() {
+        if is_unique_nested_container(&v) {
+            seed.push(v);
+        }
+    }
+    if !seed.is_empty() {
+        iterative_drop_drain(&mut seed);
+    }
+}
+
+impl Drop for ListVec {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.0.is_empty() && self.0.iter().any(is_unique_nested_container) {
+            iterative_drop_drain(&mut self.0);
+        }
+    }
+}
+
+impl Drop for DictMap {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.0.is_empty() && self.0.values().any(is_unique_nested_container) {
+            iterative_drop_dict(&mut self.0);
+        }
+    }
+}
+
+impl Drop for AskaneSet {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.items.is_empty() {
+            self.index.clear();
+            iterative_drop_drain(&mut self.items);
+        }
+    }
+}
+
+impl Drop for StructInstance {
+    #[inline]
+    fn drop(&mut self) {
+        if let Ok(mut f) = self.fields.try_borrow_mut() {
+            if !f.is_empty() {
+                iterative_drop_drain(&mut f);
+            }
+        }
+    }
+}
+
+impl Drop for BoundMethod {
+    #[inline]
+    fn drop(&mut self) {
+        let mut pair = Vec::with_capacity(2);
+        let r = std::mem::replace(&mut self.receiver, Value::Unit);
+        if is_unique_nested_container(&r) {
+            pair.push(r);
+        }
+        let f = std::mem::replace(&mut self.func, Value::Unit);
+        if is_unique_nested_container(&f) {
+            pair.push(f);
+        }
+        if !pair.is_empty() {
+            iterative_drop_drain(&mut pair);
+        }
     }
 }
 
 impl Value {
+
     #[inline]
     pub fn from_str(s: impl Into<String>) -> Self {
         Value::Str(Rc::new(s.into()))
@@ -391,6 +651,11 @@ impl Value {
     #[inline]
     pub fn dict(map: DictMap) -> Self {
         Value::Dict(Rc::new(RefCell::new(map)))
+    }
+
+    #[inline]
+    pub fn list(items: Vec<Value>) -> Self {
+        Value::List(Rc::new(RefCell::new(ListVec(items))))
     }
 
     #[inline]

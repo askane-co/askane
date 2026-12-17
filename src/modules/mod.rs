@@ -20,7 +20,7 @@ mod glob;
 pub(crate) mod hash;
 mod hex;
 pub(crate) mod html;
-mod http;
+pub(crate) mod http;
 mod image;
 mod ini;
 pub(crate) mod input;
